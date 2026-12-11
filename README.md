@@ -98,6 +98,18 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS=gaudi_open \
 
 ---
 
+## Roadmap (`v0.2.0`)
+
+1. **MME-Tiled Prefill FlashAttention-2** on Gaudi2 4-DCORE MME + 48 MiB SRAM (`~10×` faster 4K–32K long-context prefill).
+2. **Multi-Card Tensor Parallelism (`TP=2/4/8`)** in `vllm-gaudi-open` using `go_comm` + Gaudi2 RoCE scale-out NICs.
+3. **Device-Side Fused MoE Dispatch/Combine** + persistent `.gplan` MoE & MTP speculative decoding in `vllm-gaudi-open`.
+4. **Additional GGUF K/I-Quants (`Q5_K`, `IQ4_XS`) & `Q8_0` KV Cache** in `ggml-gaudi`.
+5. **PyTorch `PrivateUse1` (`torch.gaudi_open`)** experimental backend over `libgaudi_open.so`.
+
+See [docs/RELEASE_PLAN_v0.1.md](docs/RELEASE_PLAN_v0.1.md) for the full `v0.1.0` verification matrix, known limitations, and distribution plan.
+
+---
+
 ## License
 - Core library, open TPC kernels, and `ggml-gaudi`: **MIT License** (see `LICENSE`).
 - `integrations/vllm-gaudi-open/`: **Apache License 2.0**.
