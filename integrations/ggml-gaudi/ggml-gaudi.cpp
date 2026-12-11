@@ -44,6 +44,11 @@ enum GaudiKernelId {
 	GK_GEMV_Q4_K,
 	GK_DEQUANT_Q6_K,
 	GK_GEMV_Q6_K,
+	GK_DEQUANT_Q5_K,
+	GK_GEMV_Q5_K,
+	GK_DEQUANT_IQ4_XS,
+	GK_GEMV_IQ4_XS,
+	GK_QUANT_F32_Q8_0,
 	GK_FLASH_ATTN_F32,
 	GK_REPEAT_CONCAT_F32,
 	GK_COUNT
@@ -71,6 +76,11 @@ static const char * kKernelNames[GK_COUNT] = {
 	"go_gemv_q4_k",
 	"go_dequant_q6_k",
 	"go_gemv_q6_k",
+	"go_dequant_q5_k",
+	"go_gemv_q5_k",
+	"go_dequant_iq4_xs",
+	"go_gemv_iq4_xs",
+	"go_quant_f32_q8_0",
 	"go_flash_attn_f32",
 	"go_repeat_concat_f32",
 };
@@ -162,7 +172,8 @@ static struct go_tensor_desc td_4d(const ggml_tensor * t) {
 	memset(&d, 0, sizeof(d));
 	d.va = (uint64_t)(uintptr_t)t->data;
 	if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0 ||
-	    t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K) {
+	    t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K ||
+	    t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_IQ4_XS) {
 		d.dt = GO_DT_UINT8;
 		d.dims[0] = (uint32_t)ggml_row_size(t->type, t->ne[0]);
 		d.dims[1] = (uint32_t)t->ne[1];
@@ -363,6 +374,12 @@ static bool gaudi_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op)
 		return true;
 
 	case GGML_OP_CPY:
+		if (s0 && s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_Q8_0 &&
+		    is_contig_dim0(s0) && is_contig_dim0(op) && (op->ne[0] % 32 == 0) &&
+		    s0->ne[0] == op->ne[0] && s0->ne[1] == op->ne[1] &&
+		    s0->ne[2] == op->ne[2] && s0->ne[3] == op->ne[3])
+			return true;
+		/* fallthrough */
 	case GGML_OP_CONT:
 	case GGML_OP_DUP:
 		return s0 && is_f32_bf16_f16(s0->type) && is_f32_bf16_f16(op->type) && is_contig_dim0(op);
@@ -427,19 +444,24 @@ static bool gaudi_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op)
 	case GGML_OP_GET_ROWS:
 		if (!s0 || !s1 || s1->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) return false;
 		if (!is_contig_dim0(s0) || !is_contig_dim0(op)) return false;
-		if ((s0->type == GGML_TYPE_Q4_K || s0->type == GGML_TYPE_Q6_K) && (s0->ne[0] % 256 != 0))
+		if ((s0->type == GGML_TYPE_Q4_K || s0->type == GGML_TYPE_Q6_K ||
+		     s0->type == GGML_TYPE_Q5_K || s0->type == GGML_TYPE_IQ4_XS) && (s0->ne[0] % 256 != 0))
 			return false;
 		return s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_BF16 ||
 		       s0->type == GGML_TYPE_F16 || s0->type == GGML_TYPE_Q8_0 ||
 		       s0->type == GGML_TYPE_Q4_0 || s0->type == GGML_TYPE_Q4_K ||
-		       s0->type == GGML_TYPE_Q6_K;
+		       s0->type == GGML_TYPE_Q6_K || s0->type == GGML_TYPE_Q5_K ||
+		       s0->type == GGML_TYPE_IQ4_XS;
 
 	case GGML_OP_FLASH_ATTN_EXT: {
 		const ggml_tensor * mask = op->src[3];
 		const ggml_tensor * sinks = op->src[4];
 		if (!s0 || !s1 || !s2 || sinks != nullptr) return false;
 		if (s0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
-		if (!is_f32_bf16_f16(s1->type) || s1->type != s2->type) return false;
+		const bool kv_ok = (is_f32_bf16_f16(s1->type) ||
+				    (s1->type == GGML_TYPE_Q8_0 && (s0->ne[0] % 32 == 0))) &&
+				   (s1->type == s2->type);
+		if (!kv_ok) return false;
 		if (s0->ne[0] != s1->ne[0] || s0->ne[0] != s2->ne[0] || s0->ne[0] > 256) return false;
 		if (!is_contig_dim0(s0) || !is_contig_dim0(s1) || !is_contig_dim0(s2) || !is_contig_dim0(op)) return false;
 		if (mask && !(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32)) return false;
@@ -449,7 +471,7 @@ static bool gaudi_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op)
 
 	case GGML_OP_SET_ROWS:
 		if (!s0 || !s1 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_I64) return false;
-		if (!is_f32_bf16_f16(op->type)) return false;
+		if (!is_f32_bf16_f16(op->type) && !(op->type == GGML_TYPE_Q8_0 && (s0->ne[0] % 32 == 0))) return false;
 		return is_contig_dim0(s0) && is_contig_dim0(op);
 
 	case GGML_OP_REPEAT:
@@ -465,7 +487,8 @@ static bool gaudi_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op)
 		if (!is_contig_dim0(s1) || !is_contig_dim0(op)) return false;
 		if (s0->type == GGML_TYPE_Q8_0 || s0->type == GGML_TYPE_Q4_0)
 			return is_contig_dim0(s0) && (s0->ne[0] % 32 == 0);
-		if (s0->type == GGML_TYPE_Q4_K || s0->type == GGML_TYPE_Q6_K)
+		if (s0->type == GGML_TYPE_Q4_K || s0->type == GGML_TYPE_Q6_K ||
+		    s0->type == GGML_TYPE_Q5_K || s0->type == GGML_TYPE_IQ4_XS)
 			return is_contig_dim0(s0) && (s0->ne[0] % 256 == 0);
 		return is_f32_bf16_f16(s0->type);
 	}
@@ -539,6 +562,20 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 	case GGML_OP_CPY:
 	case GGML_OP_CONT:
 	case GGML_OP_DUP: {
+		if (node->op == GGML_OP_CPY && s0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_Q8_0) {
+			struct go_tpc_op op;
+			memset(&op, 0, sizeof(op));
+			op.tensors[0] = td_4d(s0);
+			op.tensors[1] = td_4d(s0);
+			op.tensors[2] = td_4d(node);
+			op.n_tensors = 3;
+			op.srf[0] = (uint32_t)s0->ne[0]; op.srf[1] = (uint32_t)s0->ne[1];
+			op.srf[2] = (uint32_t)s0->ne[2]; op.srf[3] = (uint32_t)s0->ne[3];
+			op.srf[4] = 1u; op.srf[5] = 1u; op.srf[6] = 0u; /* use_ids = 0 */
+			op.grid[0] = (uint32_t)(s0->ne[1] * s0->ne[2] * s0->ne[3]);
+			op.grid[1] = 1;
+			return go_emit_tpc(g, kva[GK_QUANT_F32_Q8_0], &op, &dep, dep.target ? 1 : 0);
+		}
 		int sdt = ggml_to_go_dt_code(s0->type);
 		int ddt = ggml_to_go_dt_code(node->type);
 		uint32_t d0 = (uint32_t)node->ne[0], d1 = (uint32_t)node->ne[1],
@@ -818,12 +855,14 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 	}
 
 	case GGML_OP_GET_ROWS: {
-		int stype = (s0->type == GGML_TYPE_F32)  ? 0 :
-			    (s0->type == GGML_TYPE_BF16) ? 1 :
-			    (s0->type == GGML_TYPE_F16)  ? 2 :
-			    (s0->type == GGML_TYPE_Q8_0) ? 3 :
-			    (s0->type == GGML_TYPE_Q4_0) ? 4 :
-			    (s0->type == GGML_TYPE_Q4_K) ? 5 : 6;
+		int stype = (s0->type == GGML_TYPE_F32)    ? 0 :
+			    (s0->type == GGML_TYPE_BF16)   ? 1 :
+			    (s0->type == GGML_TYPE_F16)    ? 2 :
+			    (s0->type == GGML_TYPE_Q8_0)   ? 3 :
+			    (s0->type == GGML_TYPE_Q4_0)   ? 4 :
+			    (s0->type == GGML_TYPE_Q4_K)   ? 5 :
+			    (s0->type == GGML_TYPE_Q6_K)   ? 6 :
+			    (s0->type == GGML_TYPE_Q5_K)   ? 7 : 8;
 		struct go_tpc_op op;
 		memset(&op, 0, sizeof(op));
 		if (stype >= 3) {
@@ -877,6 +916,12 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 		op.srf[0] = (uint32_t)s0->ne[0]; op.srf[1] = (uint32_t)s0->ne[1];
 		op.srf[2] = (uint32_t)s0->ne[2]; op.srf[3] = (uint32_t)s0->ne[3];
 		op.srf[4] = (uint32_t)s1->ne[1]; op.srf[5] = (uint32_t)s1->ne[2];
+		if (node->type == GGML_TYPE_Q8_0) {
+			op.srf[6] = 1u; /* use_ids = 1 */
+			op.grid[0] = (uint32_t)(s0->ne[1] * s0->ne[2] * s0->ne[3]);
+			op.grid[1] = 1;
+			return go_emit_tpc(g, kva[GK_QUANT_F32_Q8_0], &op, &dep, dep.target ? 1 : 0);
+		}
 		op.srf[6] = (uint32_t)ggml_to_go_dt_code(node->type);
 		op.grid[0] = (uint32_t)(s0->ne[1] * s0->ne[2] * s0->ne[3]);
 		op.grid[1] = 1;
@@ -942,7 +987,7 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 		op.srf[0] = D; op.srf[1] = T_q; op.srf[2] = kv_len;
 		op.srf[3] = n_q; op.srf[4] = n_kv; op.srf[5] = B;
 		op.srf[6] = 0u; /* mode 0: contiguous */
-		op.srf[7] = (uint32_t)ggml_to_go_dt_code(s1->type);
+		op.srf[7] = (s1->type == GGML_TYPE_Q8_0) ? 3u : (uint32_t)ggml_to_go_dt_code(s1->type);
 		op.srf[8] = !mask ? 0u : (mask->type == GGML_TYPE_F32 ? 1u : 2u);
 		op.srf[9] = mask ? (uint32_t)mask->ne[2] : 1u;
 		op.srf[10] = mask ? (uint32_t)mask->ne[3] : 1u;
@@ -999,17 +1044,22 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 			return sm;
 		}
 
-		/* Fast Path 2: Q8_0 / Q4_0 / Q4_K / Q6_K weights:
+		/* Fast Path 2: Q8_0 / Q4_0 / Q4_K / Q6_K / Q5_K / IQ4_XS weights:
 		 *   - Prefill (M > 8, 2D): 24-TPC dequant -> BF16 + 4-DCORE MME (417 TFLOPS!)
 		 *   - Decode (M <= 8 or batched): direct 24-TPC native dequant-on-the-fly GEMV (zero extra HBM)! */
 		if (s0->type == GGML_TYPE_Q8_0 || s0->type == GGML_TYPE_Q4_0 ||
-		    s0->type == GGML_TYPE_Q4_K || s0->type == GGML_TYPE_Q6_K) {
+		    s0->type == GGML_TYPE_Q4_K || s0->type == GGML_TYPE_Q6_K ||
+		    s0->type == GGML_TYPE_Q5_K || s0->type == GGML_TYPE_IQ4_XS) {
 			const int dq_kid = (s0->type == GGML_TYPE_Q8_0) ? GK_DEQUANT_Q8_0 :
 					   (s0->type == GGML_TYPE_Q4_0) ? GK_DEQUANT_Q4_0 :
-					   (s0->type == GGML_TYPE_Q4_K) ? GK_DEQUANT_Q4_K : GK_DEQUANT_Q6_K;
+					   (s0->type == GGML_TYPE_Q4_K) ? GK_DEQUANT_Q4_K :
+					   (s0->type == GGML_TYPE_Q6_K) ? GK_DEQUANT_Q6_K :
+					   (s0->type == GGML_TYPE_Q5_K) ? GK_DEQUANT_Q5_K : GK_DEQUANT_IQ4_XS;
 			const int gv_kid = (s0->type == GGML_TYPE_Q8_0) ? GK_GEMV_Q8_0 :
 					   (s0->type == GGML_TYPE_Q4_0) ? GK_GEMV_Q4_0 :
-					   (s0->type == GGML_TYPE_Q4_K) ? GK_GEMV_Q4_K : GK_GEMV_Q6_K;
+					   (s0->type == GGML_TYPE_Q4_K) ? GK_GEMV_Q4_K :
+					   (s0->type == GGML_TYPE_Q6_K) ? GK_GEMV_Q6_K :
+					   (s0->type == GGML_TYPE_Q5_K) ? GK_GEMV_Q5_K : GK_GEMV_IQ4_XS;
 			if (is_2d && M > 8 && ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(node)) {
 				uint64_t w_bf = go_scratch_alloc(dev, (size_t)N * K * 2, 256);
 				uint64_t x_bf = go_scratch_alloc(dev, (size_t)M * K * 2, 256);

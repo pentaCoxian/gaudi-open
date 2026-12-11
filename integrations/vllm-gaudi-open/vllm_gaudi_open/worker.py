@@ -2,6 +2,7 @@
 """vLLM V1 Worker powered directly by standalone libgaudi_open.so (ZERO SynapseAI)."""
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -14,7 +15,14 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from .model_runner import GaudiOpenModelRunner
-from .runtime import GaudiOpenDevice, audit_loaded_libs
+from .runtime import (
+    GO_COMM_AUTO,
+    GO_COMM_ROCE,
+    GO_COMM_SHM,
+    GO_COMM_TCP,
+    GaudiOpenDevice,
+    audit_loaded_libs,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -43,6 +51,7 @@ class GaudiOpenWorker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self.dev: Optional[GaudiOpenDevice] = None
+        self.tp_comm: int = 0
         self.model_runner: Optional[GaudiOpenModelRunner] = None  # type: ignore[assignment]
 
     def init_device(self) -> None:
@@ -72,22 +81,57 @@ class GaudiOpenWorker(WorkerBase):
         self.dev = GaudiOpenDevice(self.local_rank)
         info = self.dev.get_info()
         tel = self.dev.get_telemetry()
+        roce = self.dev.get_roce_info()
         clean, forbidden = audit_loaded_libs()
         if not clean:
             raise RuntimeError(
                 f"Forbidden closed Intel libraries detected in process maps: {forbidden}"
             )
+
+        tp_size = int(self.parallel_config.tensor_parallel_size)
+        tp_rank = int(self.rank % tp_size) if tp_size > 1 else 0
+        if tp_size > 1:
+            tr_env = os.environ.get("GAUDI_OPEN_COMM_TRANSPORT", "auto").strip().lower()
+            tr_map = {"auto": GO_COMM_AUTO, "shm": GO_COMM_SHM, "tcp": GO_COMM_TCP, "roce": GO_COMM_ROCE}
+            tr_mode = tr_map.get(tr_env, GO_COMM_AUTO)
+            group = os.environ.get("GAUDI_OPEN_COMM_GROUP", f"vllm_go_tp{tp_size}")
+            maddr = os.environ.get("MASTER_ADDR", "127.0.0.1")
+            mport = int(os.environ.get("GAUDI_OPEN_COMM_PORT", "29540"))
+            self.tp_comm = self.dev.create_comm(
+                group_name=group,
+                rank=tp_rank,
+                world_size=tp_size,
+                max_bytes=64 * 1024 * 1024,
+                transport=tr_mode,
+                master_addr=maddr,
+                master_port=mport,
+            )
+
+        roce_str = (
+            f"{roce.dev_name.decode()}:{roce.active_ports}/{roce.num_ports}x{roce.link_speed_gbps}G"
+            if roce is not None
+            else "none"
+        )
         logger.info(
-            "GaudiOpenWorker initialized device %d (%s, %.1f GiB HBM, %d mW, %d C, %d MHz) — ZERO SynapseAI verified.",
+            "GaudiOpenWorker initialized dev=%d rank=%d/%d (%s, %.1f GiB HBM, %d mW, %d C, RoCE=%s, comm=%s) — ZERO SynapseAI.",
             info.dev_idx,
+            tp_rank,
+            tp_size,
             info.name.decode("utf-8", errors="ignore"),
             info.hbm_total_bytes / GiB_bytes,
             tel.power_mw,
             tel.temp_c,
-            tel.clk_cur_mhz,
+            roce_str,
+            self.dev.comm_transport_name(self.tp_comm) if self.tp_comm else "single",
         )
 
-        self.model_runner = GaudiOpenModelRunner(self.vllm_config, self.dev)
+        self.model_runner = GaudiOpenModelRunner(
+            self.vllm_config,
+            self.dev,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_comm=self.tp_comm,
+        )
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         assert self.model_runner is not None
@@ -166,6 +210,9 @@ class GaudiOpenWorker(WorkerBase):
 
     def shutdown(self) -> None:
         if self.dev is not None:
+            if self.tp_comm:
+                self.dev.destroy_comm(self.tp_comm)
+                self.tp_comm = 0
             self.dev.close()
             self.dev = None
             logger.info("GaudiOpenWorker closed libgaudi_open.so device cleanly.")

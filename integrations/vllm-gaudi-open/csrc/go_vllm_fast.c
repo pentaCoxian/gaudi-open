@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0
- * go_vllm_fast.c — High-speed C graph emitter & persistent .gplan compiler for vllm-gaudi-open.
+ * go_vllm_fast.c — High-speed C graph emitter & persistent .gplan compiler for vllm-gaudi-open v0.2.
  *
  * Features:
- *   - Batched Paged KV scatter (go_paged_kv_scatter) + Fused O(1)-memory Paged Causal FlashAttention
- *     (go_flash_attn_f32 mode 1) -> unlocks Automatic Prefix Caching (APC) & long contexts!
- *   - Persistent HBM .gplan compilation for decode batch buckets (ZERO per-token graph rebuild!).
- *   - Supports both BF16 4-DCORE MME and Dynamic W8A8 FP8_143 4-DCORE MME!
+ *   - MME-Tiled 48 MiB SRAM Prefill FlashAttention-2 (go_emit_flash_attn_prefill_mme) for q_len >= 64
+ *     (~75x faster long-context prefill vs pure-TPC!) + Batched Paged Causal FlashAttention for decode.
+ *   - Persistent HBM .gplan compilation for decode AND MTP k-token verification buckets (T == n_logits).
+ *   - Multi-Card Tensor Parallelism (TP=2/4/8) via go_comm_allreduce_f32 after O_proj & Down_proj.
+ *   - Device-Side Fused Sparse MoE (go_moe_topk_softmax + go_moe_routed_gemv_bf16 + go_moe_combine_f32)
+ *     with ZERO host round-trip and full persistent .gplan compilation!
+ *   - BF16 4-DCORE MME and Dynamic W8A8 FP8_143 4-DCORE MME.
  */
 #include <math.h>
 #include <stdint.h>
@@ -16,7 +19,7 @@ struct go_vllm_layer {
 	uint64_t in_norm_va;
 	uint64_t post_norm_va;
 	uint64_t qkv_w_va;
-	uint64_t qkv_w_sc_va;   /* 0 for BF16; FP32 [n_qkv] channel scales for FP8_143 */
+	uint64_t qkv_w_sc_va;
 	uint64_t qkv_b_va;
 	uint64_t q_norm_va;
 	uint64_t k_norm_va;
@@ -26,8 +29,14 @@ struct go_vllm_layer {
 	uint64_t gu_w_sc_va;
 	uint64_t down_w_va;
 	uint64_t down_w_sc_va;
-	uint64_t k_pool_va;     /* BF16 [D, block_size, n_kv, num_blocks] */
-	uint64_t v_pool_va;     /* BF16 [D, block_size, n_kv, num_blocks] */
+	uint64_t k_pool_va;
+	uint64_t v_pool_va;
+	/* v0.2 Device-Side Sparse MoE fields */
+	int32_t  is_moe_layer;
+	int32_t  pad0;
+	uint64_t router_w_va;        /* BF16 [H, E] */
+	uint64_t experts_gu_3d_va;   /* BF16 [H, 2*I_moe, E] contiguous */
+	uint64_t experts_down_3d_va; /* BF16 [I_moe, H, E] contiguous */
 };
 
 struct go_vllm_kernels {
@@ -41,14 +50,24 @@ struct go_vllm_kernels {
 	uint64_t get_rows;
 	uint64_t paged_kv_scatter;
 	uint64_t flash_attn_f32;
+	uint64_t moe_topk_softmax;
+	uint64_t moe_routed_gemv_bf16;
+	uint64_t moe_combine_f32;
+};
+
+struct go_vllm_req_span {
+	int32_t tok_off;
+	int32_t q_len;
+	int32_t start_pos;
+	int32_t req_idx;
 };
 
 struct go_vllm_state {
 	int32_t num_layers;
 	int32_t hidden_size;
-	int32_t intermediate_size;
-	int32_t num_q_heads;
-	int32_t num_kv_heads;
+	int32_t intermediate_size;   /* local per-TP-rank intermediate_size */
+	int32_t num_q_heads;         /* local per-TP-rank num_q_heads */
+	int32_t num_kv_heads;        /* local per-TP-rank num_kv_heads */
 	int32_t head_dim;
 	int32_t vocab_size;
 	int32_t block_size;
@@ -56,7 +75,12 @@ struct go_vllm_state {
 	int32_t num_blocks;
 	int32_t max_blocks_per_seq;
 	int32_t max_num_seqs;
-	int32_t use_fp8;        /* 0=BF16 MME, 1=Dynamic W8A8 FP8_143 MME */
+	int32_t use_fp8;
+	int32_t use_mme_fa2;         /* 1 = use MME-tiled SRAM FA2 for prefill spans with q_len >= 64 */
+	int32_t num_experts;
+	int32_t top_k;
+	int32_t moe_inter;           /* local per-TP-rank moe_intermediate_size */
+	int32_t norm_topk_prob;
 	float   rms_norm_eps;
 	float   rope_theta;
 
@@ -66,14 +90,14 @@ struct go_vllm_state {
 	uint64_t tok_ids_va;
 	uint64_t pos_va;
 	uint64_t last_idx_va;
-	uint64_t slot_mapping_va;  /* i32 [T] */
-	uint64_t attn_meta_va;     /* i32 [T, 2]: row 0 = q_pos[t], row 1 = req_idx[t] */
-	uint64_t block_tables_va;  /* i32 [max_blocks_per_seq, max_num_seqs] */
+	uint64_t slot_mapping_va;
+	uint64_t attn_meta_va;
+	uint64_t block_tables_va;
 
 	uint64_t h_va;
 	uint64_t h_norm_va;
-	uint64_t h_act_va;      /* BF16 or FP8_143 activation staging */
-	uint64_t act_sc_va;     /* FP32 [T] per-row dynamic FP8 activation scales */
+	uint64_t h_act_va;
+	uint64_t act_sc_va;
 	uint64_t qkv_va;
 	uint64_t q_va;
 	uint64_t k_va;
@@ -84,6 +108,15 @@ struct go_vllm_state {
 	uint64_t mlp_mid_va;
 	uint64_t last_h_va;
 	uint64_t logits_va;
+
+	/* v0.2 Device-Side Sparse MoE workspaces */
+	uint64_t router_logits_va;   /* FP32  [E, T] */
+	uint64_t topk_ids_va;        /* INT32 [K, T] */
+	uint64_t topk_weights_va;    /* FP32  [K, T] */
+	uint64_t moe_gu_va;          /* FP32  [2*I_moe, K, T] */
+	uint64_t moe_mid_va;         /* FP32  [I_moe, K, T] */
+	uint64_t moe_mid_bf16_va;    /* BF16  [I_moe, K, T] */
+	uint64_t moe_down_va;        /* FP32  [H, K, T] */
 };
 
 static inline uint32_t f32_bits(float v)
@@ -170,7 +203,6 @@ static inline go_sig_t emit_linear(go_graph_t *g, const struct go_vllm_kernels *
 		cfg.split_k = 1;
 		s = go_emit_mme(g, &cfg, &s, 1);
 
-		/* Unscale: out[n, m] *= w_sc[n] * act_sc[m] */
 		s = emit_binop(g, k, out_f32, w_sc_va,       out_f32, N, M, N, 1, 2u, s);
 		s = emit_binop(g, k, out_f32, st->act_sc_va, out_f32, N, M, 1, M, 2u, s);
 		return s;
@@ -268,16 +300,19 @@ static inline go_sig_t emit_cpy4d(go_graph_t *g, const struct go_vllm_kernels *k
 	return emit_tpc1(g, k->cpy_4d, &op, dep);
 }
 
-static go_sig_t build_dense_graph(
+static go_sig_t emit_layer_attn(
+	go_device_t *dev,
 	go_graph_t *g,
 	const struct go_vllm_state *st,
 	const struct go_vllm_kernels *k,
-	const struct go_vllm_layer *layers,
+	const struct go_vllm_layer *lw,
+	const struct go_vllm_req_span *spans,
 	int32_t B,
-	int32_t T)
+	int32_t T,
+	go_sig_t sig,
+	double *flush_us_accum)
 {
 	const uint32_t H = (uint32_t)st->hidden_size;
-	const uint32_t I = (uint32_t)st->intermediate_size;
 	const uint32_t n_q = (uint32_t)st->num_q_heads;
 	const uint32_t n_kv = (uint32_t)st->num_kv_heads;
 	const uint32_t hd = (uint32_t)st->head_dim;
@@ -286,63 +321,88 @@ static go_sig_t build_dense_graph(
 	const uint32_t n_qkv = q_dim + 2u * kv_dim;
 	const float inv_sqrt_hd = 1.0f / sqrtf((float)hd);
 
-	go_graph_reset(g);
-	go_sig_t sig = { 0, 0 };
+	sig = emit_rms_mul(g, k, st->h_va, lw->in_norm_va, st->h_norm_va, H, (uint32_t)T, st->rms_norm_eps, sig);
+	sig = emit_linear(g, k, st, st->h_norm_va, lw->qkv_w_va, lw->qkv_w_sc_va, st->qkv_va, (uint32_t)T, n_qkv, H, sig);
+	if (lw->qkv_b_va) {
+		sig = emit_binop(g, k, st->qkv_va, lw->qkv_b_va, st->qkv_va, n_qkv, (uint32_t)T, n_qkv, 1u, 0u, sig);
+	}
 
-	/* 1. Token embeddings: GET_ROWS BF16 -> F32 [H, T] */
-	sig = emit_get_rows(g, k, st->embed_va, st->tok_ids_va, st->h_va,
-			    H, (uint32_t)st->vocab_size, (uint32_t)T, 1u, sig);
+	sig = emit_cpy4d(g, k,
+			 mk_td(st->qkv_va, GO_DT_FP32, hd, n_q, (uint32_t)T, 1, 1, hd, n_qkv, (uint64_t)n_qkv * T),
+			 mk_td(st->q_va,   GO_DT_FP32, hd, n_q, (uint32_t)T, 1, 0, 0, 0, 0),
+			 hd, n_q, (uint32_t)T, 1, sig);
+	sig = emit_cpy4d(g, k,
+			 mk_td(st->qkv_va + (uint64_t)q_dim * 4ull, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 1, hd, n_qkv, (uint64_t)n_qkv * T),
+			 mk_td(st->k_va, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0),
+			 hd, n_kv, (uint32_t)T, 1, sig);
+	sig = emit_cpy4d(g, k,
+			 mk_td(st->qkv_va + (uint64_t)(q_dim + kv_dim) * 4ull, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 1, hd, n_qkv, (uint64_t)n_qkv * T),
+			 mk_td(st->v_va, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0),
+			 hd, n_kv, (uint32_t)T, 1, sig);
 
-	/* 2. All L Transformer layers (batched PagedAttention: ~16 ops/layer regardless of B!) */
-	for (int32_t l = 0; l < st->num_layers; ++l) {
-		const struct go_vllm_layer *lw = &layers[l];
+	if (lw->q_norm_va) {
+		sig = emit_rms_mul(g, k, st->q_va, lw->q_norm_va, st->q_va, hd, n_q * (uint32_t)T, st->rms_norm_eps, sig);
+	}
+	if (lw->k_norm_va) {
+		sig = emit_rms_mul(g, k, st->k_va, lw->k_norm_va, st->k_va, hd, n_kv * (uint32_t)T, st->rms_norm_eps, sig);
+	}
 
-		sig = emit_rms_mul(g, k, st->h_va, lw->in_norm_va, st->h_norm_va, H, (uint32_t)T, st->rms_norm_eps, sig);
-		sig = emit_linear(g, k, st, st->h_norm_va, lw->qkv_w_va, lw->qkv_w_sc_va, st->qkv_va, (uint32_t)T, n_qkv, H, sig);
-		if (lw->qkv_b_va) {
-			sig = emit_binop(g, k, st->qkv_va, lw->qkv_b_va, st->qkv_va, n_qkv, (uint32_t)T, n_qkv, 1u, 0u, sig);
+	sig = emit_rope(g, k, st->q_va, st->pos_va, hd, n_q,  (uint32_t)T, st->rope_theta, sig);
+	sig = emit_rope(g, k, st->k_va, st->pos_va, hd, n_kv, (uint32_t)T, st->rope_theta, sig);
+
+	/* Batched Paged KV Scatter */
+	struct go_tpc_op sc;
+	memset(&sc, 0, sizeof(sc));
+	sc.tensors[0] = mk_td(st->k_va,            GO_DT_FP32,  hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0);
+	sc.tensors[1] = mk_td(st->v_va,            GO_DT_FP32,  hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0);
+	sc.tensors[2] = mk_td(st->slot_mapping_va, GO_DT_INT32, (uint32_t)T, 1, 1, 1, 0, 0, 0, 0);
+	sc.tensors[3] = mk_td(lw->k_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
+	sc.tensors[4] = mk_td(lw->v_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
+	sc.n_tensors = 5;
+	sc.srf[0] = hd; sc.srf[1] = n_kv; sc.srf[2] = (uint32_t)T;
+	sc.srf[3] = (uint32_t)st->block_size; sc.srf[4] = (uint32_t)st->block_shift;
+	sc.grid[0] = n_kv * (uint32_t)T;
+	sc.grid[1] = 1;
+	sig = emit_tpc1(g, k->paged_kv_scatter, &sc, sig);
+
+	/* Choose MME-Tiled 48 MiB SRAM FlashAttention-2 for long prefill spans (q_len >= 64) */
+	int use_mme_all = 0;
+	if (dev && st->use_mme_fa2 && spans && B > 0) {
+		int all_long = 1;
+		for (int32_t i = 0; i < B; ++i) {
+			if (spans[i].q_len < 64) { all_long = 0; break; }
 		}
+		use_mme_all = all_long;
+	}
 
-		/* Split fused QKV into token-major Q [hd, n_q, T], K [hd, n_kv, T], V [hd, n_kv, T] */
-		sig = emit_cpy4d(g, k,
-				 mk_td(st->qkv_va, GO_DT_FP32, hd, n_q, (uint32_t)T, 1, 1, hd, n_qkv, (uint64_t)n_qkv * T),
-				 mk_td(st->q_va,   GO_DT_FP32, hd, n_q, (uint32_t)T, 1, 0, 0, 0, 0),
-				 hd, n_q, (uint32_t)T, 1, sig);
-		sig = emit_cpy4d(g, k,
-				 mk_td(st->qkv_va + (uint64_t)q_dim * 4ull, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 1, hd, n_qkv, (uint64_t)n_qkv * T),
-				 mk_td(st->k_va, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0),
-				 hd, n_kv, (uint32_t)T, 1, sig);
-		sig = emit_cpy4d(g, k,
-				 mk_td(st->qkv_va + (uint64_t)(q_dim + kv_dim) * 4ull, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 1, hd, n_qkv, (uint64_t)n_qkv * T),
-				 mk_td(st->v_va, GO_DT_FP32, hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0),
-				 hd, n_kv, (uint32_t)T, 1, sig);
-
-		if (lw->q_norm_va) {
-			sig = emit_rms_mul(g, k, st->q_va, lw->q_norm_va, st->q_va, hd, n_q * (uint32_t)T, st->rms_norm_eps, sig);
+	if (use_mme_all) {
+		for (int32_t i = 0; i < B; ++i) {
+			const struct go_vllm_req_span *sp = &spans[i];
+			uint64_t tok_byte_off = (uint64_t)sp->tok_off * (uint64_t)q_dim * 4ull;
+			struct go_fa2_prefill_cfg fc;
+			memset(&fc, 0, sizeof(fc));
+			fc.q_len              = (uint32_t)sp->q_len;
+			fc.kv_len             = (uint32_t)(sp->start_pos + sp->q_len);
+			fc.start_pos          = (uint32_t)sp->start_pos;
+			fc.n_q_heads          = n_q;
+			fc.n_kv_heads         = n_kv;
+			fc.head_dim           = hd;
+			fc.scale              = inv_sqrt_hd;
+			fc.causal             = true;
+			fc.is_paged           = true;
+			fc.block_size         = (uint32_t)st->block_size;
+			fc.block_shift        = (uint32_t)st->block_shift;
+			fc.num_blocks         = (uint32_t)st->num_blocks;
+			fc.max_blocks_per_seq = (uint32_t)st->max_blocks_per_seq;
+			fc.req_idx            = (uint32_t)sp->req_idx;
+			fc.q_va               = st->q_va + tok_byte_off;
+			fc.k_va               = lw->k_pool_va;
+			fc.v_va               = lw->v_pool_va;
+			fc.block_table_va     = st->block_tables_va;
+			fc.o_va               = st->attn_out_va + tok_byte_off;
+			sig = go_emit_flash_attn_prefill_mme(dev, g, &fc, &sig, 1, flush_us_accum);
 		}
-		if (lw->k_norm_va) {
-			sig = emit_rms_mul(g, k, st->k_va, lw->k_norm_va, st->k_va, hd, n_kv * (uint32_t)T, st->rms_norm_eps, sig);
-		}
-
-		sig = emit_rope(g, k, st->q_va, st->pos_va, hd, n_q,  (uint32_t)T, st->rope_theta, sig);
-		sig = emit_rope(g, k, st->k_va, st->pos_va, hd, n_kv, (uint32_t)T, st->rope_theta, sig);
-
-		/* Batched Paged KV Scatter (1 launch for ALL B requests!) */
-		struct go_tpc_op sc;
-		memset(&sc, 0, sizeof(sc));
-		sc.tensors[0] = mk_td(st->k_va,            GO_DT_FP32,  hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0);
-		sc.tensors[1] = mk_td(st->v_va,            GO_DT_FP32,  hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0);
-		sc.tensors[2] = mk_td(st->slot_mapping_va, GO_DT_INT32, (uint32_t)T, 1, 1, 1, 0, 0, 0, 0);
-		sc.tensors[3] = mk_td(lw->k_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
-		sc.tensors[4] = mk_td(lw->v_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
-		sc.n_tensors = 5;
-		sc.srf[0] = hd; sc.srf[1] = n_kv; sc.srf[2] = (uint32_t)T;
-		sc.srf[3] = (uint32_t)st->block_size; sc.srf[4] = (uint32_t)st->block_shift;
-		sc.grid[0] = n_kv * (uint32_t)T;
-		sc.grid[1] = 1;
-		sig = emit_tpc1(g, k->paged_kv_scatter, &sc, sig);
-
-		/* Batched Fused Online-Softmax Paged Causal FlashAttention (1 launch for ALL B requests, O(1) memory!) */
+	} else {
 		struct go_tpc_op fa;
 		memset(&fa, 0, sizeof(fa));
 		fa.tensors[0] = mk_td(st->q_va,            GO_DT_FP32,  hd, n_q, (uint32_t)T, 1, 0, 0, 0, 0);
@@ -360,64 +420,240 @@ static go_sig_t build_dense_graph(
 		fa.grid[0] = n_q * (uint32_t)T;
 		fa.grid[1] = 1;
 		sig = emit_tpc1(g, k->flash_attn_f32, &fa, sig);
+	}
 
-		/* O proj + residual add */
-		sig = emit_linear(g, k, st, st->attn_out_va, lw->o_w_va, lw->o_w_sc_va, st->o_out_va, (uint32_t)T, H, q_dim, sig);
-		sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, (uint32_t)T, H, (uint32_t)T, 0u, sig);
+	/* O projection (leaves output in st->o_out_va for optional TP AllReduce before residual add) */
+	sig = emit_linear(g, k, st, st->attn_out_va, lw->o_w_va, lw->o_w_sc_va, st->o_out_va, (uint32_t)T, H, q_dim, sig);
+	return sig;
+}
 
-		/* Post-norm + Fused Gate/Up MME + SwiGLU + Down MME + residual add */
-		sig = emit_rms_mul(g, k, st->h_va, lw->post_norm_va, st->h_norm_va, H, (uint32_t)T, st->rms_norm_eps, sig);
-		sig = emit_linear(g, k, st, st->h_norm_va, lw->gu_w_va, lw->gu_w_sc_va, st->gu_va, (uint32_t)T, 2u * I, H, sig);
+static go_sig_t emit_layer_mlp(
+	go_graph_t *g,
+	const struct go_vllm_state *st,
+	const struct go_vllm_kernels *k,
+	const struct go_vllm_layer *lw,
+	int32_t T,
+	int add_residual_inline,
+	go_sig_t sig)
+{
+	const uint32_t H = (uint32_t)st->hidden_size;
+	const uint32_t I = (uint32_t)st->intermediate_size;
 
+	sig = emit_rms_mul(g, k, st->h_va, lw->post_norm_va, st->h_norm_va, H, (uint32_t)T, st->rms_norm_eps, sig);
+
+	if (lw->is_moe_layer && lw->router_w_va && lw->experts_gu_3d_va && lw->experts_down_3d_va) {
+		/* Device-side Fused Sparse MoE (ZERO host round-trip, 100% persistent .gplan compatible!) */
+		const uint32_t E     = (uint32_t)st->num_experts;
+		const uint32_t K_top = (uint32_t)st->top_k;
+		const uint32_t I_moe = (uint32_t)st->moe_inter;
+		const uint32_t TK    = (uint32_t)T * K_top;
+
+		/* 1. Cast h_norm -> BF16 once (reused by Router MME + Routed Gate/Up GEMV!) */
+		sig = emit_cast_bf16(g, k, st->h_norm_va, st->h_act_va, H, (uint32_t)T, sig);
+
+		/* 2. Router logits = h_norm_bf16 @ router_w^T -> [E, T] */
+		struct go_gemm_cfg rcfg;
+		memset(&rcfg, 0, sizeof(rcfg));
+		rcfg.M = (uint32_t)T; rcfg.N = E; rcfg.K = H; rcfg.batch = 1;
+		rcfg.dt_in = GO_DT_BF16; rcfg.dt_out = GO_DT_FP32;
+		rcfg.trans_a = false; rcfg.trans_b = true;
+		rcfg.base_a = st->h_act_va; rcfg.base_b = lw->router_w_va; rcfg.base_c = st->router_logits_va;
+		rcfg.split_k = 1;
+		sig = go_emit_mme(g, &rcfg, &sig, 1);
+
+		/* 3. Device-side Softmax + Top-K selection */
+		struct go_tpc_op tkop;
+		memset(&tkop, 0, sizeof(tkop));
+		tkop.tensors[0] = mk_td(st->router_logits_va, GO_DT_FP32,  E,     (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		tkop.tensors[1] = mk_td(st->topk_ids_va,      GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		tkop.tensors[2] = mk_td(st->topk_weights_va,  GO_DT_FP32,  K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		tkop.n_tensors = 3;
+		tkop.srf[0] = E; tkop.srf[1] = K_top; tkop.srf[2] = (uint32_t)st->norm_topk_prob;
+		tkop.grid[0] = (uint32_t)T; tkop.grid[1] = 1;
+		sig = emit_tpc1(g, k->moe_topk_softmax, &tkop, sig);
+
+		/* 4. Sparse-routed BF16 Gate/Up GEMV (O(K) bandwidth!) */
+		struct go_tpc_op gu_op;
+		memset(&gu_op, 0, sizeof(gu_op));
+		gu_op.tensors[0] = mk_td(st->h_act_va,          GO_DT_BF16,  H, 	  (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		gu_op.tensors[1] = mk_td(lw->experts_gu_3d_va,  GO_DT_BF16,  H, 2u * I_moe, E, 1, 0, 0, 0, 0);
+		gu_op.tensors[2] = mk_td(st->topk_ids_va,       GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		gu_op.tensors[3] = mk_td(st->moe_gu_va,         GO_DT_FP32,  2u * I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+		gu_op.n_tensors = 4;
+		gu_op.srf[0] = H; gu_op.srf[1] = 2u * I_moe; gu_op.srf[2] = K_top; gu_op.srf[3] = 0u;
+		gu_op.grid[0] = (2u * I_moe + 63u) >> 6;
+		gu_op.grid[1] = TK;
+		sig = emit_tpc1(g, k->moe_routed_gemv_bf16, &gu_op, sig);
+
+		/* 5. SwiGLU across all T * K active expert slots */
 		struct go_tpc_op glu;
 		memset(&glu, 0, sizeof(glu));
-		glu.tensors[0] = mk_td(st->gu_va,      GO_DT_FP32, 2u * I, (uint32_t)T, 1, 1, 0, 0, 0, 0);
-		glu.tensors[1] = mk_td(st->mlp_mid_va, GO_DT_FP32, I,      (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		glu.tensors[0] = mk_td(st->moe_gu_va,  GO_DT_FP32, 2u * I_moe, TK, 1, 1, 0, 0, 0, 0);
+		glu.tensors[1] = mk_td(st->moe_mid_va, GO_DT_FP32, I_moe,      TK, 1, 1, 0, 0, 0, 0);
 		glu.n_tensors = 2;
-		glu.srf[0] = I;
-		glu.srf[1] = 12; /* SWIGLU_SPLIT */
-		glu.grid[0] = (uint32_t)T;
-		glu.grid[1] = 1;
+		glu.srf[0] = I_moe; glu.srf[1] = 12u; /* SWIGLU_SPLIT */
+		glu.grid[0] = TK; glu.grid[1] = 1;
 		sig = emit_tpc1(g, k->unary_f32, &glu, sig);
 
-		sig = emit_linear(g, k, st, st->mlp_mid_va, lw->down_w_va, lw->down_w_sc_va, st->o_out_va, (uint32_t)T, H, I, sig);
-		sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, (uint32_t)T, H, (uint32_t)T, 0u, sig);
+		/* 6. Cast moe_mid -> BF16 + Sparse-routed BF16 Down GEMV */
+		sig = emit_cast_bf16(g, k, st->moe_mid_va, st->moe_mid_bf16_va, I_moe, TK, sig);
+		struct go_tpc_op dn_op;
+		memset(&dn_op, 0, sizeof(dn_op));
+		dn_op.tensors[0] = mk_td(st->moe_mid_bf16_va,     GO_DT_BF16,  I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+		dn_op.tensors[1] = mk_td(lw->experts_down_3d_va,  GO_DT_BF16,  I_moe, H, E, 1, 0, 0, 0, 0);
+		dn_op.tensors[2] = mk_td(st->topk_ids_va,         GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		dn_op.tensors[3] = mk_td(st->moe_down_va,         GO_DT_FP32,  H, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+		dn_op.n_tensors = 4;
+		dn_op.srf[0] = I_moe; dn_op.srf[1] = H; dn_op.srf[2] = K_top; dn_op.srf[3] = 1u;
+		dn_op.grid[0] = (H + 63u) >> 6;
+		dn_op.grid[1] = TK;
+		sig = emit_tpc1(g, k->moe_routed_gemv_bf16, &dn_op, sig);
+
+		/* 7. Device-side Fused Weighted Combine + Residual Add into h_va */
+		struct go_tpc_op cmb;
+		memset(&cmb, 0, sizeof(cmb));
+		cmb.tensors[0] = mk_td(st->moe_down_va,     GO_DT_FP32,  H, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+		cmb.tensors[1] = mk_td(st->topk_ids_va,     GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		cmb.tensors[2] = mk_td(st->topk_weights_va, GO_DT_FP32,  K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		cmb.tensors[3] = mk_td(st->h_va,            GO_DT_FP32,  H, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+		cmb.n_tensors = 4;
+		cmb.srf[0] = H; cmb.srf[1] = K_top; cmb.srf[2] = 1u; /* mode 1: sparse-routed */
+		cmb.grid[0] = (uint32_t)T; cmb.grid[1] = 1;
+		return emit_tpc1(g, k->moe_combine_f32, &cmb, sig);
 	}
 
-	/* 3. Gather B last-token hidden states + Final RMSNorm + LM Head BF16 MME */
-	if (T == B) {
-		sig = emit_rms_mul(g, k, st->h_va, st->final_norm_va, st->last_h_va, H, (uint32_t)B, st->rms_norm_eps, sig);
-	} else {
-		sig = emit_get_rows(g, k, st->h_va, st->last_idx_va, st->last_h_va, H, (uint32_t)T, (uint32_t)B, 0u, sig);
-		sig = emit_rms_mul(g, k, st->last_h_va, st->final_norm_va, st->last_h_va, H, (uint32_t)B, st->rms_norm_eps, sig);
+	/* Dense MLP: Gate/Up MME + SwiGLU + Down MME (+ optional inline residual add) */
+	sig = emit_linear(g, k, st, st->h_norm_va, lw->gu_w_va, lw->gu_w_sc_va, st->gu_va, (uint32_t)T, 2u * I, H, sig);
+
+	struct go_tpc_op glu;
+	memset(&glu, 0, sizeof(glu));
+	glu.tensors[0] = mk_td(st->gu_va,      GO_DT_FP32, 2u * I, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+	glu.tensors[1] = mk_td(st->mlp_mid_va, GO_DT_FP32, I,      (uint32_t)T, 1, 1, 0, 0, 0, 0);
+	glu.n_tensors = 2;
+	glu.srf[0] = I;
+	glu.srf[1] = 12; /* SWIGLU_SPLIT */
+	glu.grid[0] = (uint32_t)T;
+	glu.grid[1] = 1;
+	sig = emit_tpc1(g, k->unary_f32, &glu, sig);
+
+	sig = emit_linear(g, k, st, st->mlp_mid_va, lw->down_w_va, lw->down_w_sc_va, st->o_out_va, (uint32_t)T, H, I, sig);
+	if (add_residual_inline) {
+		sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, (uint32_t)T, H, (uint32_t)T, 0u, sig);
 	}
-	sig = emit_cast_bf16(g, k, st->last_h_va, st->h_act_va, H, (uint32_t)B, sig);
+	return sig;
+}
+
+static go_sig_t emit_final_lm_head(
+	go_graph_t *g,
+	const struct go_vllm_state *st,
+	const struct go_vllm_kernels *k,
+	int32_t T,
+	int32_t n_logits,
+	go_sig_t sig)
+{
+	const uint32_t H = (uint32_t)st->hidden_size;
+	if (T == n_logits) {
+		sig = emit_rms_mul(g, k, st->h_va, st->final_norm_va, st->last_h_va, H, (uint32_t)n_logits, st->rms_norm_eps, sig);
+	} else {
+		sig = emit_get_rows(g, k, st->h_va, st->last_idx_va, st->last_h_va, H, (uint32_t)T, (uint32_t)n_logits, 0u, sig);
+		sig = emit_rms_mul(g, k, st->last_h_va, st->final_norm_va, st->last_h_va, H, (uint32_t)n_logits, st->rms_norm_eps, sig);
+	}
+	sig = emit_cast_bf16(g, k, st->last_h_va, st->h_act_va, H, (uint32_t)n_logits, sig);
 	struct go_gemm_cfg lm;
 	memset(&lm, 0, sizeof(lm));
-	lm.M = (uint32_t)B; lm.N = (uint32_t)st->vocab_size; lm.K = H; lm.batch = 1;
+	lm.M = (uint32_t)n_logits; lm.N = (uint32_t)st->vocab_size; lm.K = H; lm.batch = 1;
 	lm.dt_in = GO_DT_BF16; lm.dt_out = GO_DT_FP32;
 	lm.trans_a = false; lm.trans_b = true;
 	lm.base_a = st->h_act_va; lm.base_b = st->lm_head_va; lm.base_c = st->logits_va;
 	lm.split_k = 1;
-	sig = go_emit_mme(g, &lm, &sig, 1);
-
-	return sig;
+	return go_emit_mme(g, &lm, &sig, 1);
 }
 
-/* Compile a reusable persistent HBM .gplan for decode batch size B (T == B)! */
+/* Compile a reusable persistent HBM .gplan for decode OR MTP k-token verification (T == n_logits, Dense OR MoE)! */
 go_plan_t *go_vllm_compile_decode_plan(
 	go_graph_t *g,
 	const struct go_vllm_state *st,
 	const struct go_vllm_kernels *k,
 	const struct go_vllm_layer *layers,
-	int32_t B)
+	int32_t T_bucket)
 {
-	go_sig_t sig = build_dense_graph(g, st, k, layers, B, B);
+	const uint32_t H = (uint32_t)st->hidden_size;
+	go_graph_reset(g);
+	go_sig_t sig = { 0, 0 };
+	sig = emit_get_rows(g, k, st->embed_va, st->tok_ids_va, st->h_va,
+			    H, (uint32_t)st->vocab_size, (uint32_t)T_bucket, 1u, sig);
+	for (int32_t l = 0; l < st->num_layers; ++l) {
+		sig = emit_layer_attn(NULL, g, st, k, &layers[l], NULL, T_bucket, T_bucket, sig, NULL);
+		sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, (uint32_t)T_bucket, H, (uint32_t)T_bucket, 0u, sig);
+		sig = emit_layer_mlp(g, st, k, &layers[l], T_bucket, 1, sig);
+	}
+	sig = emit_final_lm_head(g, st, k, T_bucket, T_bucket, sig);
 	if (!sig.target || go_graph_error(g) != 0) return NULL;
 	return go_graph_compile(g, &sig, 1);
 }
 
-/* Execute ephemeral prefill / mixed batch step in 1 CS (with auto-flush safety if >1100 SOBs) */
+/* Execute ephemeral prefill / mixed / MTP / TP step with MME-tiled SRAM FA2 + auto-flush + optional go_comm TP AllReduce! */
+int go_vllm_execute_step_v2(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_vllm_state *st,
+	const struct go_vllm_kernels *k,
+	const struct go_vllm_layer *layers,
+	const struct go_vllm_req_span *spans,
+	int32_t B,
+	int32_t T,
+	int32_t n_logits,
+	go_comm_t *tp_comm,
+	double *hw_us_out)
+{
+	const uint32_t H = (uint32_t)st->hidden_size;
+	double total_us = 0.0;
+	go_scratch_reset(dev);
+	go_graph_reset(g);
+	go_sig_t sig = { 0, 0 };
+
+	sig = emit_get_rows(g, k, st->embed_va, st->tok_ids_va, st->h_va,
+			    H, (uint32_t)st->vocab_size, (uint32_t)T, 1u, sig);
+
+	for (int32_t l = 0; l < st->num_layers; ++l) {
+		if (!tp_comm && sig.target && go_graph_needs_flush(g, 950u, 800u)) {
+			if (go_graph_maybe_flush(dev, g, &sig, 950u, 800u, 1, 60u, &total_us) != 0)
+				return -1;
+		}
+		sig = emit_layer_attn(dev, g, st, k, &layers[l], spans, B, T, sig, &total_us);
+
+		if (tp_comm) {
+			/* Flush Attention + O_proj -> AllReduce partial sums across TP ranks -> Residual add */
+			if (go_graph_maybe_flush(dev, g, &sig, 1u, 1u, 1, 60u, &total_us) != 0)
+				return -1;
+			if (go_comm_allreduce_f32(tp_comm, dev, st->o_out_va, st->o_out_va, (size_t)T * H) != 0)
+				return -1;
+		}
+		sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, (uint32_t)T, H, (uint32_t)T, 0u, sig);
+
+		int inline_res = (tp_comm == NULL) ? 1 : 0;
+		sig = emit_layer_mlp(g, st, k, &layers[l], T, inline_res, sig);
+
+		if (tp_comm && !layers[l].is_moe_layer) {
+			/* Flush Down_proj -> AllReduce partial sums across TP ranks -> Residual add */
+			if (go_graph_maybe_flush(dev, g, &sig, 1u, 1u, 1, 60u, &total_us) != 0)
+				return -1;
+			if (go_comm_allreduce_f32(tp_comm, dev, st->o_out_va, st->o_out_va, (size_t)T * H) != 0)
+				return -1;
+			sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, (uint32_t)T, H, (uint32_t)T, 0u, sig);
+		}
+	}
+
+	sig = emit_final_lm_head(g, st, k, T, n_logits, sig);
+	if (!sig.target || go_graph_error(g) != 0) return -1;
+	double tail_us = 0.0;
+	int rc = go_graph_run_once(dev, g, &sig, 1, 60, &tail_us);
+	total_us += tail_us;
+	if (hw_us_out) *hw_us_out = total_us;
+	return rc;
+}
+
+/* Backwards-compatible v0.1 wrapper */
 int go_vllm_execute_step(
 	go_device_t *dev,
 	go_graph_t *g,
@@ -428,11 +664,5 @@ int go_vllm_execute_step(
 	int32_t T,
 	double *hw_us_out)
 {
-	go_scratch_reset(dev);
-	go_sig_t sig = build_dense_graph(g, st, k, layers, B, T);
-	if (!sig.target || go_graph_error(g) != 0) return -1;
-	double us = 0.0;
-	int rc = go_graph_run_once(dev, g, &sig, 1, 60, &us);
-	if (hw_us_out) *hw_us_out = us;
-	return rc;
+	return go_vllm_execute_step_v2(dev, g, st, k, layers, NULL, B, T, B, NULL, hw_us_out);
 }

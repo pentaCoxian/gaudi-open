@@ -47,6 +47,29 @@ static inline float128 fa_ld_kv128(tensor t, int kv_dt, int d0, int c1, int c2, 
 		r = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){d0, c1, c2, c3, 0}, t));
 	} else if (kv_dt == 2) {
 		r = v_convert_f16_to_f32_all_b(v_f16_ld_tnsr_b((int5){d0, c1, c2, c3, 0}, t));
+	} else if (kv_dt == 3) {
+		/* Q8_0 KV cache (34 bytes per 32 elements, linear output) */
+		const int64 lane = (int64)V_LANE_ID_32;
+		float64 v0 = 0.0f, v1 = 0.0f;
+		for (int sub = 0; sub < 4; ++sub) {
+			const int bidx = (d0 >> 5) + sub;
+			if ((bidx << 5) >= D) break;
+			const int boff = bidx * 34;
+			const unsigned int lo = go_ld_u8(gen_addr((int5){boff,     c1, c2, c3, 0}, t));
+			const unsigned int hi = go_ld_u8(gen_addr((int5){boff + 1, c1, c2, c3, 0}, t));
+			const float sc = go_fp16_to_f32_s(lo | (hi << 8));
+			for (int j = 0; j < 32; ++j) {
+				const unsigned int qb = go_ld_u8(gen_addr((int5){boff + 2 + j, c1, c2, c3, 0}, t));
+				const int qs = (qb >= 128u) ? ((int)qb - 256) : (int)qb;
+				const float64 fv = (float64)((float)qs * sc);
+				if (sub < 2)
+					v0 = v_f32_sel_eq_i32_b(lane, (sub << 5) + j, fv, v0);
+				else
+					v1 = v_f32_sel_eq_i32_b(lane, ((sub - 2) << 5) + j, fv, v1);
+			}
+		}
+		r.v1 = v0;
+		r.v2 = v1;
 	} else {
 		const float64 v0 = v_f32_ld_tnsr_b((int5){d0, c1, c2, c3, 0}, t);
 		const float64 v1 = (d0 + 64 < D)
@@ -83,7 +106,7 @@ void main(tensor Q, tensor K, tensor V, tensor Msk, tensor Aux, tensor Out,
 	const int r_gqa = go_idiv(n_q, n_kv);
 	const int64 lane = (int64)V_LANE_ID_32;
 	const int has_hi = (D > 128);
-	const int use_eo = (kv_dt != 0); /* BF16/F16 loads are in even/odd layout: keep Q & O in EO for ZERO inner shuffle! */
+	const int use_eo = (kv_dt == 1 || kv_dt == 2); /* BF16/F16 loads are in even/odd layout: keep Q & O in EO for ZERO inner shuffle! */
 	const float64 NEG_INF_V = (float64)(-3.0e38f);
 
 	for (int work = start[0]; work < end[0]; ++work) {

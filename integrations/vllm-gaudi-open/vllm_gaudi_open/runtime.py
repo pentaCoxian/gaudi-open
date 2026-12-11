@@ -64,6 +64,39 @@ class GoTelemetry(ctypes.Structure):
     ]
 
 
+class GoRoceInfo(ctypes.Structure):
+    _fields_ = [
+        ("dev_name", ctypes.c_char * 32),
+        ("fw_ver", ctypes.c_char * 64),
+        ("node_guid", ctypes.c_char * 32),
+        ("num_ports", ctypes.c_uint32),
+        ("active_ports", ctypes.c_uint32),
+        ("ports_mask", ctypes.c_uint32),
+        ("ext_ports_mask", ctypes.c_uint32),
+        ("link_speed_gbps", ctypes.c_uint32),
+        ("verbs_available", ctypes.c_int),
+    ]
+
+
+GO_COMM_AUTO = 0
+GO_COMM_SHM = 1
+GO_COMM_TCP = 2
+GO_COMM_ROCE = 3
+
+
+class GoCommCfg(ctypes.Structure):
+    _fields_ = [
+        ("group_name", ctypes.c_char_p),
+        ("rank", ctypes.c_int),
+        ("world_size", ctypes.c_int),
+        ("max_bytes", ctypes.c_size_t),
+        ("transport", ctypes.c_int),
+        ("master_addr", ctypes.c_char_p),
+        ("master_port", ctypes.c_int),
+        ("roce_port", ctypes.c_int),
+    ]
+
+
 class GoSig(ctypes.Structure):
     _fields_ = [
         ("sob", ctypes.c_uint32),
@@ -166,6 +199,31 @@ def _bind_lib(lib_path: str) -> ctypes.CDLL:
 
     lib.go_get_telemetry.argtypes = [ctypes.c_void_p, ctypes.POINTER(GoTelemetry)]
     lib.go_get_telemetry.restype = ctypes.c_int
+
+    lib.go_get_roce_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(GoRoceInfo)]
+    lib.go_get_roce_info.restype = ctypes.c_int
+
+    lib.go_comm_create_ex.argtypes = [ctypes.POINTER(GoCommCfg)]
+    lib.go_comm_create_ex.restype = ctypes.c_void_p
+
+    lib.go_comm_transport_name.argtypes = [ctypes.c_void_p]
+    lib.go_comm_transport_name.restype = ctypes.c_char_p
+
+    lib.go_comm_barrier.argtypes = [ctypes.c_void_p]
+    lib.go_comm_barrier.restype = ctypes.c_int
+
+    lib.go_comm_allreduce_f32.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t
+    ]
+    lib.go_comm_allreduce_f32.restype = ctypes.c_int
+
+    lib.go_comm_allgather.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t
+    ]
+    lib.go_comm_allgather.restype = ctypes.c_int
+
+    lib.go_comm_destroy.argtypes = [ctypes.c_void_p]
+    lib.go_comm_destroy.restype = None
 
     lib.go_malloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
     lib.go_malloc.restype = ctypes.c_uint64
@@ -281,6 +339,9 @@ _OPEN_KERNEL_NAMES = (
     "go_get_rows",
     "go_paged_kv_scatter",
     "go_flash_attn_f32",
+    "go_moe_topk_softmax",
+    "go_moe_routed_gemv_bf16",
+    "go_moe_combine_f32",
 )
 
 
@@ -335,6 +396,46 @@ class GaudiOpenDevice:
         tel = GoTelemetry()
         self.lib.go_get_telemetry(self.handle, ctypes.byref(tel))
         return tel
+
+    def get_roce_info(self) -> Optional[GoRoceInfo]:
+        ri = GoRoceInfo()
+        if self.lib.go_get_roce_info(self.handle, ctypes.byref(ri)) == 0:
+            return ri
+        return None
+
+    def create_comm(
+        self,
+        group_name: str,
+        rank: int,
+        world_size: int,
+        max_bytes: int = 32 * 1024 * 1024,
+        transport: int = GO_COMM_AUTO,
+        master_addr: str = "127.0.0.1",
+        master_port: int = 29510,
+    ) -> int:
+        cfg = GoCommCfg(
+            group_name=group_name.encode("utf-8"),
+            rank=int(rank),
+            world_size=int(world_size),
+            max_bytes=int(max_bytes),
+            transport=int(transport),
+            master_addr=master_addr.encode("utf-8"),
+            master_port=int(master_port),
+            roce_port=0,
+        )
+        comm = self.lib.go_comm_create_ex(ctypes.byref(cfg))
+        if not comm:
+            err = (self.lib.go_last_error() or b"").decode("utf-8", errors="ignore")
+            raise RuntimeError(f"go_comm_create_ex failed: {err}")
+        return int(comm)
+
+    def comm_transport_name(self, comm_ptr: int) -> str:
+        raw = self.lib.go_comm_transport_name(ctypes.c_void_p(comm_ptr))
+        return (raw or b"unknown").decode("utf-8", errors="ignore")
+
+    def destroy_comm(self, comm_ptr: int) -> None:
+        if comm_ptr:
+            self.lib.go_comm_destroy(ctypes.c_void_p(comm_ptr))
 
     def malloc(self, nbytes: int, align: int = 256) -> int:
         va = int(self.lib.go_malloc(self.handle, int(nbytes), int(align)))

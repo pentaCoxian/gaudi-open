@@ -128,7 +128,7 @@ void main(tensor src, tensor ids, tensor dst,
 					v_f32_st_tnsr((int5){b * 256 + c * 64, i1, i2, i3, 0}, dst, out);
 				}
 			}
-		} else {
+		} else if (src_type == 6) {
 			/* Q6_K: 210 bytes per 256 elements */
 			const int r_flat = ((i3 * s2) + j2) * s_rows + row_id;
 			const int nsb = ne0 >> 8;
@@ -162,6 +162,72 @@ void main(tensor src, tensor ids, tensor dst,
 					}
 					v_f32_st_tnsr((int5){b * 256 + h * 128,      i1, i2, i3, 0}, dst, v0);
 					v_f32_st_tnsr((int5){b * 256 + h * 128 + 64, i1, i2, i3, 0}, dst, v1);
+				}
+			}
+		} else if (src_type == 7) {
+			/* Q5_K: 176 bytes per 256 elements */
+			const int r_flat = ((i3 * s2) + j2) * s_rows + row_id;
+			const int nsb = ne0 >> 8;
+			for (int b = 0; b < nsb; ++b) {
+				const int boff = b * 176;
+				const float d    = go_fp16_to_f32_s(go_ld_u16(gen_addr((int5){boff,     r_flat, 0, 0, 0}, src)));
+				const float dmin = go_fp16_to_f32_s(go_ld_u16(gen_addr((int5){boff + 2, r_flat, 0, 0, 0}, src)));
+				unsigned int sc[12];
+				for (int k = 0; k < 12; ++k)
+					sc[k] = go_ld_u8(gen_addr((int5){boff + 4 + k, r_flat, 0, 0, 0}, src));
+				for (int c = 0; c < 4; ++c) {
+					const int j0 = 2 * c, j1 = 2 * c + 1;
+					const unsigned int s0 = (j0 < 4) ? (sc[j0] & 63u) : ((sc[j0 + 4] & 0xFu) | ((sc[j0 - 4] >> 6) << 4));
+					const unsigned int m0 = (j0 < 4) ? (sc[j0 + 4] & 63u) : ((sc[j0 + 4] >> 4) | ((sc[j0] >> 6) << 4));
+					const unsigned int s1 = (j1 < 4) ? (sc[j1] & 63u) : ((sc[j1 + 4] & 0xFu) | ((sc[j1 - 4] >> 6) << 4));
+					const unsigned int m1 = (j1 < 4) ? (sc[j1 + 4] & 63u) : ((sc[j1 + 4] >> 4) | ((sc[j1] >> 6) << 4));
+					const float d0 = d * (float)s0, dm0 = dmin * (float)m0;
+					const float d1 = d * (float)s1, dm1 = dmin * (float)m1;
+					const unsigned int mb0 = 1u << (unsigned int)(2 * c);
+					const unsigned int mb1 = 1u << (unsigned int)(2 * c + 1);
+					float64 out = 0.0f;
+					for (int j = 0; j < 32; ++j) {
+						const unsigned int q  = go_ld_u8(gen_addr((int5){boff + 48 + c * 32 + j, r_flat, 0, 0, 0}, src));
+						const unsigned int qh = go_ld_u8(gen_addr((int5){boff + 16 + j,          r_flat, 0, 0, 0}, src));
+						const unsigned int ql = (q & 0xFu) + ((qh & mb0) ? 16u : 0u);
+						const unsigned int qi = (q >> 4)   + ((qh & mb1) ? 16u : 0u);
+						out = v_f32_sel_eq_i32_b(lane, j,      (float64)(d0 * (float)ql - dm0), out);
+						out = v_f32_sel_eq_i32_b(lane, j + 32, (float64)(d1 * (float)qi - dm1), out);
+					}
+					v_f32_st_tnsr((int5){b * 256 + c * 64, i1, i2, i3, 0}, dst, out);
+				}
+			}
+		} else {
+			/* IQ4_XS (src_type == 8): 136 bytes per 256 elements */
+			static const float kvals[16] = {
+				-127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+				   1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
+			};
+			const int r_flat = ((i3 * s2) + j2) * s_rows + row_id;
+			const int nsb = ne0 >> 8;
+			for (int b = 0; b < nsb; ++b) {
+				const int boff = b * 136;
+				const float d = go_fp16_to_f32_s(go_ld_u16(gen_addr((int5){boff, r_flat, 0, 0, 0}, src)));
+				const unsigned int sc_h = go_ld_u16(gen_addr((int5){boff + 2, r_flat, 0, 0, 0}, src));
+				unsigned int sc_l[4];
+				for (int s = 0; s < 4; ++s)
+					sc_l[s] = go_ld_u8(gen_addr((int5){boff + 4 + s, r_flat, 0, 0, 0}, src));
+				for (int c = 0; c < 4; ++c) {
+					const int ib0 = 2 * c, ib1 = 2 * c + 1;
+					const int ls0 = (int)(((sc_l[ib0 >> 1] >> (4 * (ib0 & 1))) & 0xFu) | (((sc_h >> (2 * ib0)) & 3u) << 4));
+					const int ls1 = (int)(((sc_l[ib1 >> 1] >> (4 * (ib1 & 1))) & 0xFu) | (((sc_h >> (2 * ib1)) & 3u) << 4));
+					const float dl0 = d * (float)(ls0 - 32);
+					const float dl1 = d * (float)(ls1 - 32);
+					float64 out = 0.0f;
+					for (int j = 0; j < 16; ++j) {
+						const unsigned int q0 = go_ld_u8(gen_addr((int5){boff + 8 + ib0 * 16 + j, r_flat, 0, 0, 0}, src));
+						const unsigned int q1 = go_ld_u8(gen_addr((int5){boff + 8 + ib1 * 16 + j, r_flat, 0, 0, 0}, src));
+						out = v_f32_sel_eq_i32_b(lane, j,      (float64)(dl0 * kvals[q0 & 0xFu]), out);
+						out = v_f32_sel_eq_i32_b(lane, j + 16, (float64)(dl0 * kvals[q0 >> 4]),   out);
+						out = v_f32_sel_eq_i32_b(lane, j + 32, (float64)(dl1 * kvals[q1 & 0xFu]), out);
+						out = v_f32_sel_eq_i32_b(lane, j + 48, (float64)(dl1 * kvals[q1 >> 4]),   out);
+					}
+					v_f32_st_tnsr((int5){b * 256 + c * 64, i1, i2, i3, 0}, dst, out);
 				}
 			}
 		}

@@ -111,6 +111,8 @@ class GaudiOpenPlatform(Platform):
 
         if parallel_config.world_size == 1:
             parallel_config.distributed_executor_backend = "uni"
+        elif parallel_config.distributed_executor_backend in ("auto", None):
+            parallel_config.distributed_executor_backend = "mp"
 
         if parallel_config.enable_dbo:
             parallel_config.enable_dbo = False

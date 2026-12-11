@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Generic Multi-Model Gaudi2 Transformer Engine over standalone libgaudi_open.so.
+"""Generic Multi-Model Gaudi2 Transformer Engine over standalone libgaudi_open.so (v0.2.0).
 
 Features:
-  - True Paged KV Cache + Fused O(1)-memory Online-Softmax Paged Causal FlashAttention
-    (supports Automatic Prefix Caching, chunked prefill, long context, continuous batching).
-  - Persistent compiled HBM .gplan decode bucketing (go_graph_compile + go_plan_exec):
-    ZERO graph rebuild / ZERO CB upload per decode token!
+  - MME-Tiled 48 MiB SRAM Prefill FlashAttention-2 (~75x faster long-context prefill) +
+    Fused O(1)-memory Online-Softmax Paged Causal FlashAttention for decode & APC.
+  - Persistent compiled HBM .gplan decode & MTP k-token verification buckets (Dense AND Sparse MoE!).
+  - Multi-Card Tensor Parallelism (TP=2/4/8) with Megatron column/row sharding + go_comm AllReduce.
+  - Device-Side Fused Sparse MoE (go_moe_topk_softmax + go_moe_routed_gemv_bf16 + go_moe_combine_f32):
+    ZERO host round-trips, O(K) bandwidth, full persistent .gplan compilation!
   - BF16 4-DCORE MME and Dynamic W8A8 FP8_143 4-DCORE MME (GAUDI_OPEN_QUANT=fp8).
-  - Dense GQA/MHA (Qwen2/2.5/3, Llama, Mistral) + Sparse MoE (Mixtral, Qwen2/3-MoE).
   - ZERO SynapseAI, ZERO closed Intel user-mode libraries.
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ import json
 import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -26,18 +27,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from .runtime import (
-    GO_DT_BF16,
-    GO_DT_FP32,
-    GO_DT_INT32,
-    GO_DT_UINT8,
-    GaudiOpenDevice,
-    GoGemmCfg,
-    GoSig,
-    GoTpcOp,
-    f32_bits,
-    make_td,
-)
+from .runtime import GaudiOpenDevice
 
 
 @dataclass
@@ -65,20 +55,21 @@ class LayerWeights:
     in_norm_va: int
     post_norm_va: int
     qkv_w_va: int
-    qkv_w_sc_va: int     # 0 for BF16; FP32 [n_qkv] channel scale for FP8_143
-    qkv_b_va: int        # 0 if no QKV bias
-    q_norm_va: int       # 0 if no per-head Q RMSNorm
-    k_norm_va: int       # 0 if no per-head K RMSNorm
+    qkv_w_sc_va: int
+    qkv_b_va: int
+    q_norm_va: int
+    k_norm_va: int
     o_w_va: int
     o_w_sc_va: int
-    gu_w_va: int         # 0 for MoE layers
+    gu_w_va: int
     gu_w_sc_va: int
-    down_w_va: int       # 0 for MoE layers
+    down_w_va: int
     down_w_sc_va: int
-    # Optional Sparse MoE weights
+    # v0.2 Device-Side Sparse MoE contiguous 3D tensors
+    is_moe_layer: bool = False
     router_w_va: int = 0
-    expert_gu_va: List[int] = field(default_factory=list)
-    expert_down_va: List[int] = field(default_factory=list)
+    experts_gu_3d_va: int = 0
+    experts_down_3d_va: int = 0
 
 
 @dataclass
@@ -105,6 +96,11 @@ class _GoVllmLayer(ctypes.Structure):
         ("down_w_sc_va", ctypes.c_uint64),
         ("k_pool_va", ctypes.c_uint64),
         ("v_pool_va", ctypes.c_uint64),
+        ("is_moe_layer", ctypes.c_int32),
+        ("pad0", ctypes.c_int32),
+        ("router_w_va", ctypes.c_uint64),
+        ("experts_gu_3d_va", ctypes.c_uint64),
+        ("experts_down_3d_va", ctypes.c_uint64),
     ]
 
 
@@ -120,6 +116,18 @@ class _GoVllmKernels(ctypes.Structure):
         ("get_rows", ctypes.c_uint64),
         ("paged_kv_scatter", ctypes.c_uint64),
         ("flash_attn_f32", ctypes.c_uint64),
+        ("moe_topk_softmax", ctypes.c_uint64),
+        ("moe_routed_gemv_bf16", ctypes.c_uint64),
+        ("moe_combine_f32", ctypes.c_uint64),
+    ]
+
+
+class _GoVllmReqSpan(ctypes.Structure):
+    _fields_ = [
+        ("tok_off", ctypes.c_int32),
+        ("q_len", ctypes.c_int32),
+        ("start_pos", ctypes.c_int32),
+        ("req_idx", ctypes.c_int32),
     ]
 
 
@@ -138,6 +146,11 @@ class _GoVllmState(ctypes.Structure):
         ("max_blocks_per_seq", ctypes.c_int32),
         ("max_num_seqs", ctypes.c_int32),
         ("use_fp8", ctypes.c_int32),
+        ("use_mme_fa2", ctypes.c_int32),
+        ("num_experts", ctypes.c_int32),
+        ("top_k", ctypes.c_int32),
+        ("moe_inter", ctypes.c_int32),
+        ("norm_topk_prob", ctypes.c_int32),
         ("rms_norm_eps", ctypes.c_float),
         ("rope_theta", ctypes.c_float),
         ("embed_va", ctypes.c_uint64),
@@ -163,6 +176,13 @@ class _GoVllmState(ctypes.Structure):
         ("mlp_mid_va", ctypes.c_uint64),
         ("last_h_va", ctypes.c_uint64),
         ("logits_va", ctypes.c_uint64),
+        ("router_logits_va", ctypes.c_uint64),
+        ("topk_ids_va", ctypes.c_uint64),
+        ("topk_weights_va", ctypes.c_uint64),
+        ("moe_gu_va", ctypes.c_uint64),
+        ("moe_mid_va", ctypes.c_uint64),
+        ("moe_mid_bf16_va", ctypes.c_uint64),
+        ("moe_down_va", ctypes.c_uint64),
     ]
 
 
@@ -180,17 +200,20 @@ def _load_fast_c_lib():
     ]
     lib.go_vllm_compile_decode_plan.restype = ctypes.c_void_p
 
-    lib.go_vllm_execute_step.argtypes = [
+    lib.go_vllm_execute_step_v2.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.POINTER(_GoVllmState),
         ctypes.POINTER(_GoVllmKernels),
         ctypes.POINTER(_GoVllmLayer),
+        ctypes.POINTER(_GoVllmReqSpan),
         ctypes.c_int32,
         ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_double),
     ]
-    lib.go_vllm_execute_step.restype = ctypes.c_int
+    lib.go_vllm_execute_step_v2.restype = ctypes.c_int
     return lib
 
 
@@ -247,13 +270,40 @@ class GaudiOpenTransformerEngine:
         dev: GaudiOpenDevice,
         model_name_or_path: str,
         quant_mode: Optional[str] = None,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        tp_comm: int = 0,
     ):
         self.dev = dev
+        self.graph = dev.lib.go_graph_create(dev.handle, 0)
+        assert self.graph, "go_graph_create failed"
         self.model_dir = _resolve_model_dir(model_name_or_path)
         self.cfg = load_transformer_config(self.model_dir)
+        self.tp_rank = int(tp_rank)
+        self.tp_size = max(1, int(tp_size))
+        self.tp_comm = int(tp_comm) if self.tp_size > 1 else 0
+
+        assert self.cfg.num_attention_heads % self.tp_size == 0, (
+            f"num_attention_heads ({self.cfg.num_attention_heads}) must be divisible by tp_size ({self.tp_size})"
+        )
+        assert self.cfg.intermediate_size % self.tp_size == 0, (
+            f"intermediate_size ({self.cfg.intermediate_size}) must be divisible by tp_size ({self.tp_size})"
+        )
+
+        self.local_num_q_heads = self.cfg.num_attention_heads // self.tp_size
+        if self.cfg.num_key_value_heads >= self.tp_size and self.cfg.num_key_value_heads % self.tp_size == 0:
+            self.local_num_kv_heads = self.cfg.num_key_value_heads // self.tp_size
+            self._kv_shard_start = self.tp_rank * self.local_num_kv_heads
+        else:
+            # Replicate KV head(s) across TP ranks when n_kv < tp_size
+            self.local_num_kv_heads = 1
+            self._kv_shard_start = (self.tp_rank * self.cfg.num_key_value_heads) // self.tp_size
+        self.local_intermediate_size = self.cfg.intermediate_size // self.tp_size
+
         qenv = (quant_mode or os.environ.get("GAUDI_OPEN_QUANT", "")).strip().lower()
         self.use_fp8: bool = (qenv == "fp8")
         self.use_gplan_cache: bool = (os.environ.get("GAUDI_OPEN_GPLAN_CACHE", "1") != "0")
+        self.use_mme_fa2: bool = (os.environ.get("GAUDI_OPEN_MME_FA2", "1") != "0")
         self.is_moe: bool = (self.cfg.num_experts > 0 and self.cfg.num_experts_per_tok > 0)
 
         self.layers: List[LayerWeights] = []
@@ -262,7 +312,6 @@ class GaudiOpenTransformerEngine:
         self.final_norm_va: int = 0
         self.weights_bytes: int = 0
 
-        # Paged BF16 KV cache pools: [num_blocks, n_kv, block_size, hd]
         self.k_pool_va: List[int] = []
         self.v_pool_va: List[int] = []
         self.num_blocks: int = 0
@@ -271,9 +320,9 @@ class GaudiOpenTransformerEngine:
         self.max_blocks_per_seq: int = 0
         self.max_num_seqs: int = 0
         self.max_batch_tokens: int = 0
+        self.max_logit_rows: int = 0
         self.kv_cache_bytes: int = 0
 
-        # Runtime activation & dynamic paged-metadata buffers
         self.tok_ids_va: int = 0
         self.pos_va: int = 0
         self.last_idx_va: int = 0
@@ -295,7 +344,15 @@ class GaudiOpenTransformerEngine:
         self.mlp_mid_va: int = 0
         self.last_h_va: int = 0
         self.logits_va: int = 0
+
+        # v0.2 Device-Side Sparse MoE buffers
         self.router_logits_va: int = 0
+        self.topk_ids_va: int = 0
+        self.topk_weights_va: int = 0
+        self.moe_gu_va: int = 0
+        self.moe_mid_va: int = 0
+        self.moe_mid_bf16_va: int = 0
+        self.moe_down_va: int = 0
 
         self.load_sec: float = 0.0
         self.last_exec_us: float = 0.0
@@ -304,9 +361,6 @@ class GaudiOpenTransformerEngine:
         self._c_layers = None
         self._decode_plans: Dict[int, int] = {}
 
-    # ------------------------------------------------------------------
-    # Weight loading directly into Gaudi2 HBM (BF16 or per-channel FP8_143)
-    # ------------------------------------------------------------------
     def _upload_bf16(self, t: torch.Tensor) -> int:
         tb = t.to(torch.bfloat16).contiguous()
         nbytes = tb.numel() * 2
@@ -324,10 +378,8 @@ class GaudiOpenTransformerEngine:
         return va
 
     def _upload_linear(self, t: torch.Tensor) -> Tuple[int, int]:
-        """Upload linear weight [N, K] as BF16 or per-channel FP8_143 (returning (w_va, w_sc_va))."""
         if not self.use_fp8:
             return self._upload_bf16(t), 0
-        # Per-output-channel symmetric quantization into Gaudi2 FP8_143 (bias=7, range [-240, 240])
         wf = t.to(torch.float32)
         sc = wf.abs().amax(dim=1).clamp(min=1e-8) / 240.0
         wq = (wf / sc[:, None]).clamp(-240.0, 240.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
@@ -359,6 +411,14 @@ class GaudiOpenTransformerEngine:
                 handles[sf] = safe_open(sf, framework="pt", device="cpu")
             return handles[sf].get_tensor(name)  # type: ignore[attr-defined]
 
+        hd = self.cfg.head_dim
+        q_row0 = self.tp_rank * self.local_num_q_heads * hd
+        q_row1 = q_row0 + self.local_num_q_heads * hd
+        kv_row0 = self._kv_shard_start * hd
+        kv_row1 = kv_row0 + self.local_num_kv_heads * hd
+        i_row0 = self.tp_rank * self.local_intermediate_size
+        i_row1 = i_row0 + self.local_intermediate_size
+
         try:
             emb_w = get_t("model.embed_tokens.weight")
             if emb_w is None:
@@ -386,30 +446,37 @@ class GaudiOpenTransformerEngine:
                 in_norm = self._upload_f32(get_t(f"{p}.input_layernorm.weight"))  # type: ignore[arg-type]
                 post_norm = self._upload_f32(get_t(f"{p}.post_attention_layernorm.weight"))  # type: ignore[arg-type]
 
-                qw = get_t(f"{p}.self_attn.q_proj.weight")
-                kw = get_t(f"{p}.self_attn.k_proj.weight")
-                vw = get_t(f"{p}.self_attn.v_proj.weight")
-                assert qw is not None and kw is not None and vw is not None
+                qw = get_t(f"{p}.self_attn.q_proj.weight")[q_row0:q_row1, :]  # type: ignore[index]
+                kw = get_t(f"{p}.self_attn.k_proj.weight")[kv_row0:kv_row1, :]  # type: ignore[index]
+                vw = get_t(f"{p}.self_attn.v_proj.weight")[kv_row0:kv_row1, :]  # type: ignore[index]
                 qkv_w_va, qkv_w_sc_va = self._upload_linear(torch.cat([qw, kw, vw], dim=0))
 
                 qb = get_t(f"{p}.self_attn.q_proj.bias")
                 kb = get_t(f"{p}.self_attn.k_proj.bias")
                 vb = get_t(f"{p}.self_attn.v_proj.bias")
-                qkv_b_va = self._upload_f32(torch.cat([qb, kb, vb], dim=0)) if (qb is not None and kb is not None and vb is not None) else 0
+                if qb is not None and kb is not None and vb is not None:
+                    qkv_b_va = self._upload_f32(
+                        torch.cat([qb[q_row0:q_row1], kb[kv_row0:kv_row1], vb[kv_row0:kv_row1]], dim=0)
+                    )
+                else:
+                    qkv_b_va = 0
 
                 qn = get_t(f"{p}.self_attn.q_norm.weight")
                 kn = get_t(f"{p}.self_attn.k_norm.weight")
                 q_norm_va = self._upload_f32(qn) if qn is not None else 0
                 k_norm_va = self._upload_f32(kn) if kn is not None else 0
 
-                o_w_va, o_w_sc_va = self._upload_linear(get_t(f"{p}.self_attn.o_proj.weight"))  # type: ignore[arg-type]
+                ow = get_t(f"{p}.self_attn.o_proj.weight")[:, q_row0:q_row1]  # type: ignore[index]
+                o_w_va, o_w_sc_va = self._upload_linear(ow)
 
-                # Dense MLP vs Sparse MoE MLP
                 gw = get_t(f"{p}.mlp.gate_proj.weight")
                 uw = get_t(f"{p}.mlp.up_proj.weight")
                 if gw is not None and uw is not None:
-                    gu_w_va, gu_w_sc_va = self._upload_linear(torch.cat([gw, uw], dim=0))
-                    down_w_va, down_w_sc_va = self._upload_linear(get_t(f"{p}.mlp.down_proj.weight"))  # type: ignore[arg-type]
+                    gu_w_va, gu_w_sc_va = self._upload_linear(
+                        torch.cat([gw[i_row0:i_row1, :], uw[i_row0:i_row1, :]], dim=0)
+                    )
+                    dw = get_t(f"{p}.mlp.down_proj.weight")[:, i_row0:i_row1]  # type: ignore[index]
+                    down_w_va, down_w_sc_va = self._upload_linear(dw)
                     self.layers.append(
                         LayerWeights(
                             in_norm_va=in_norm, post_norm_va=post_norm,
@@ -421,15 +488,16 @@ class GaudiOpenTransformerEngine:
                         )
                     )
                 else:
-                    # Sparse MoE layer (Mixtral / Qwen2-MoE / Qwen3-MoE)
+                    # Device-side Sparse MoE layer: pack experts into contiguous 3D BF16 HBM tensors!
                     self.is_moe = True
                     rw = get_t(f"{p}.mlp.gate.weight")
                     if rw is None:
                         rw = get_t(f"{p}.block_sparse_moe.gate.weight")
                     assert rw is not None, f"Missing MoE router weight in layer {l}"
                     router_w_va = self._upload_bf16(rw)
-                    egu_vas: List[int] = []
-                    edown_vas: List[int] = []
+
+                    gu_list: List[torch.Tensor] = []
+                    dn_list: List[torch.Tensor] = []
                     for e in range(self.cfg.num_experts):
                         eg = get_t(f"{p}.mlp.experts.{e}.gate_proj.weight")
                         eu = get_t(f"{p}.mlp.experts.{e}.up_proj.weight")
@@ -439,8 +507,11 @@ class GaudiOpenTransformerEngine:
                             eu = get_t(f"{p}.block_sparse_moe.experts.{e}.w3.weight")
                             ed = get_t(f"{p}.block_sparse_moe.experts.{e}.w2.weight")
                         assert eg is not None and eu is not None and ed is not None
-                        egu_vas.append(self._upload_bf16(torch.cat([eg, eu], dim=0)))
-                        edown_vas.append(self._upload_bf16(ed))
+                        gu_list.append(torch.cat([eg, eu], dim=0))
+                        dn_list.append(ed)
+                    # Contiguous 3D [E, 2*I_moe, H] and [E, H, I_moe] for TPC 3D dynamic indexing!
+                    experts_gu_3d_va = self._upload_bf16(torch.stack(gu_list, dim=0))
+                    experts_down_3d_va = self._upload_bf16(torch.stack(dn_list, dim=0))
                     self.layers.append(
                         LayerWeights(
                             in_norm_va=in_norm, post_norm_va=post_norm,
@@ -448,9 +519,10 @@ class GaudiOpenTransformerEngine:
                             q_norm_va=q_norm_va, k_norm_va=k_norm_va,
                             o_w_va=o_w_va, o_w_sc_va=o_w_sc_va,
                             gu_w_va=0, gu_w_sc_va=0, down_w_va=0, down_w_sc_va=0,
+                            is_moe_layer=True,
                             router_w_va=router_w_va,
-                            expert_gu_va=egu_vas,
-                            expert_down_va=edown_vas,
+                            experts_gu_3d_va=experts_gu_3d_va,
+                            experts_down_3d_va=experts_down_3d_va,
                         )
                     )
         finally:
@@ -458,9 +530,6 @@ class GaudiOpenTransformerEngine:
 
         self.load_sec = time.perf_counter() - t0
 
-    # ------------------------------------------------------------------
-    # Paged KV Pool + Runtime Workspace Allocation
-    # ------------------------------------------------------------------
     def allocate_paged_buffers(
         self,
         num_blocks: int,
@@ -476,25 +545,27 @@ class GaudiOpenTransformerEngine:
         self.max_num_seqs = int(max_num_seqs)
         self.max_blocks_per_seq = max(1, (int(max_model_len) + block_size - 1) // block_size)
         self.max_batch_tokens = int(max_batch_tokens)
+        # Allow returning up to 8*B logits (supports MTP k=1..7 verification in 1 forward pass!)
+        self.max_logit_rows = min(self.max_batch_tokens, max(self.max_num_seqs * 8, 64))
 
         c = self.cfg
-        q_dim = c.num_attention_heads * c.head_dim
-        kv_dim = c.num_key_value_heads * c.head_dim
+        n_q = self.local_num_q_heads
+        n_kv = self.local_num_kv_heads
+        q_dim = n_q * c.head_dim
+        kv_dim = n_kv * c.head_dim
         n_qkv = q_dim + 2 * kv_dim
-        inter = max(c.intermediate_size, c.moe_intermediate_size)
+        inter = max(self.local_intermediate_size, c.moe_intermediate_size)
         T = self.max_batch_tokens
         B = self.max_num_seqs
 
-        # Per-layer Paged BF16 KV pools: [num_blocks, n_kv, block_size, hd]
-        pool_layer_bytes = self.num_blocks * c.num_key_value_heads * self.block_size * c.head_dim * 2
+        pool_layer_bytes = self.num_blocks * n_kv * self.block_size * c.head_dim * 2
         self.k_pool_va = [self.dev.malloc(pool_layer_bytes, 256) for _ in range(c.num_hidden_layers)]
         self.v_pool_va = [self.dev.malloc(pool_layer_bytes, 256) for _ in range(c.num_hidden_layers)]
         self.kv_cache_bytes = 2 * c.num_hidden_layers * pool_layer_bytes
 
-        # Dynamic per-step metadata & activation buffers
         self.tok_ids_va = self.dev.malloc(T * 4, 256)
         self.pos_va = self.dev.malloc(T * 4, 256)
-        self.last_idx_va = self.dev.malloc(B * 4, 256)
+        self.last_idx_va = self.dev.malloc(self.max_logit_rows * 4, 256)
         self.slot_mapping_va = self.dev.malloc(T * 4, 256)
         self.attn_meta_va = self.dev.malloc(2 * T * 4, 256)
         self.block_tables_va = self.dev.malloc(B * self.max_blocks_per_seq * 4, 256)
@@ -511,113 +582,144 @@ class GaudiOpenTransformerEngine:
         self.o_out_va = self.dev.malloc(T * c.hidden_size * 4, 256)
         self.gu_va = self.dev.malloc(T * 2 * inter * 4, 256)
         self.mlp_mid_va = self.dev.malloc(T * inter * 4, 256)
-        self.last_h_va = self.dev.malloc(B * c.hidden_size * 4, 256)
-        self.logits_va = self.dev.malloc(B * c.vocab_size * 4, 256)
+        self.last_h_va = self.dev.malloc(self.max_logit_rows * c.hidden_size * 4, 256)
+        self.logits_va = self.dev.malloc(self.max_logit_rows * c.vocab_size * 4, 256)
+
         if self.is_moe:
-            self.router_logits_va = self.dev.malloc(T * c.num_experts * 4, 256)
+            K = max(1, c.num_experts_per_tok)
+            E = max(1, c.num_experts)
+            I_moe = max(1, c.moe_intermediate_size)
+            self.router_logits_va = self.dev.malloc(T * E * 4, 256)
+            self.topk_ids_va = self.dev.malloc(T * K * 4, 256)
+            self.topk_weights_va = self.dev.malloc(T * K * 4, 256)
+            self.moe_gu_va = self.dev.malloc(T * K * 2 * I_moe * 4, 256)
+            self.moe_mid_va = self.dev.malloc(T * K * I_moe * 4, 256)
+            self.moe_mid_bf16_va = self.dev.malloc(T * K * I_moe * 2, 256)
+            self.moe_down_va = self.dev.malloc(T * K * c.hidden_size * 4, 256)
 
-        if _FAST_C_LIB is not None and not self.is_moe:
-            self._c_state = _GoVllmState(
-                num_layers=c.num_hidden_layers,
-                hidden_size=c.hidden_size,
-                intermediate_size=c.intermediate_size,
-                num_q_heads=c.num_attention_heads,
-                num_kv_heads=c.num_key_value_heads,
-                head_dim=c.head_dim,
-                vocab_size=c.vocab_size,
-                block_size=self.block_size,
-                block_shift=self.block_shift,
-                num_blocks=self.num_blocks,
-                max_blocks_per_seq=self.max_blocks_per_seq,
-                max_num_seqs=self.max_num_seqs,
-                use_fp8=1 if self.use_fp8 else 0,
-                rms_norm_eps=c.rms_norm_eps,
-                rope_theta=c.rope_theta,
-                embed_va=self.embed_va,
-                lm_head_va=self.lm_head_va,
-                final_norm_va=self.final_norm_va,
-                tok_ids_va=self.tok_ids_va,
-                pos_va=self.pos_va,
-                last_idx_va=self.last_idx_va,
-                slot_mapping_va=self.slot_mapping_va,
-                attn_meta_va=self.attn_meta_va,
-                block_tables_va=self.block_tables_va,
-                h_va=self.h_va,
-                h_norm_va=self.h_norm_va,
-                h_act_va=self.h_act_va,
-                act_sc_va=self.act_sc_va,
-                qkv_va=self.qkv_va,
-                q_va=self.q_va,
-                k_va=self.k_va,
-                v_va=self.v_va,
-                attn_out_va=self.attn_out_va,
-                o_out_va=self.o_out_va,
-                gu_va=self.gu_va,
-                mlp_mid_va=self.mlp_mid_va,
-                last_h_va=self.last_h_va,
-                logits_va=self.logits_va,
-            )
-            kd = self.dev.kernels
-            self._c_kernels = _GoVllmKernels(
-                cast_f32_bf16=kd["go_cast_f32_bf16"],
-                cast_f32_fp8_143=kd["go_cast_f32_fp8_143"],
-                cpy_4d=kd["go_cpy_4d"],
-                binop_f32=kd["go_binop_f32"],
-                unary_f32=kd["go_unary_f32"],
-                rms_norm_f32=kd["go_rms_norm_f32"],
-                rope_f32=kd["go_rope_f32"],
-                get_rows=kd["go_get_rows"],
-                paged_kv_scatter=kd["go_paged_kv_scatter"],
-                flash_attn_f32=kd["go_flash_attn_f32"],
-            )
-            arr_t = _GoVllmLayer * c.num_hidden_layers
-            self._c_layers = arr_t(
-                *[
-                    _GoVllmLayer(
-                        in_norm_va=lw.in_norm_va,
-                        post_norm_va=lw.post_norm_va,
-                        qkv_w_va=lw.qkv_w_va,
-                        qkv_w_sc_va=lw.qkv_w_sc_va,
-                        qkv_b_va=lw.qkv_b_va,
-                        q_norm_va=lw.q_norm_va,
-                        k_norm_va=lw.k_norm_va,
-                        o_w_va=lw.o_w_va,
-                        o_w_sc_va=lw.o_w_sc_va,
-                        gu_w_va=lw.gu_w_va,
-                        gu_w_sc_va=lw.gu_w_sc_va,
-                        down_w_va=lw.down_w_va,
-                        down_w_sc_va=lw.down_w_sc_va,
-                        k_pool_va=self.k_pool_va[i],
-                        v_pool_va=self.v_pool_va[i],
-                    )
-                    for i, lw in enumerate(self.layers)
-                ]
-            )
+        assert _FAST_C_LIB is not None, "libgaudi_open_vllm.so missing — run build_ext.sh"
+        self._c_state = _GoVllmState(
+            num_layers=c.num_hidden_layers,
+            hidden_size=c.hidden_size,
+            intermediate_size=self.local_intermediate_size,
+            num_q_heads=n_q,
+            num_kv_heads=n_kv,
+            head_dim=c.head_dim,
+            vocab_size=c.vocab_size,
+            block_size=self.block_size,
+            block_shift=self.block_shift,
+            num_blocks=self.num_blocks,
+            max_blocks_per_seq=self.max_blocks_per_seq,
+            max_num_seqs=self.max_num_seqs,
+            use_fp8=1 if self.use_fp8 else 0,
+            use_mme_fa2=1 if self.use_mme_fa2 else 0,
+            num_experts=c.num_experts,
+            top_k=c.num_experts_per_tok,
+            moe_inter=c.moe_intermediate_size,
+            norm_topk_prob=1 if c.norm_topk_prob else 0,
+            rms_norm_eps=c.rms_norm_eps,
+            rope_theta=c.rope_theta,
+            embed_va=self.embed_va,
+            lm_head_va=self.lm_head_va,
+            final_norm_va=self.final_norm_va,
+            tok_ids_va=self.tok_ids_va,
+            pos_va=self.pos_va,
+            last_idx_va=self.last_idx_va,
+            slot_mapping_va=self.slot_mapping_va,
+            attn_meta_va=self.attn_meta_va,
+            block_tables_va=self.block_tables_va,
+            h_va=self.h_va,
+            h_norm_va=self.h_norm_va,
+            h_act_va=self.h_act_va,
+            act_sc_va=self.act_sc_va,
+            qkv_va=self.qkv_va,
+            q_va=self.q_va,
+            k_va=self.k_va,
+            v_va=self.v_va,
+            attn_out_va=self.attn_out_va,
+            o_out_va=self.o_out_va,
+            gu_va=self.gu_va,
+            mlp_mid_va=self.mlp_mid_va,
+            last_h_va=self.last_h_va,
+            logits_va=self.logits_va,
+            router_logits_va=self.router_logits_va,
+            topk_ids_va=self.topk_ids_va,
+            topk_weights_va=self.topk_weights_va,
+            moe_gu_va=self.moe_gu_va,
+            moe_mid_va=self.moe_mid_va,
+            moe_mid_bf16_va=self.moe_mid_bf16_va,
+            moe_down_va=self.moe_down_va,
+        )
+        kd = self.dev.kernels
+        self._c_kernels = _GoVllmKernels(
+            cast_f32_bf16=kd["go_cast_f32_bf16"],
+            cast_f32_fp8_143=kd["go_cast_f32_fp8_143"],
+            cpy_4d=kd["go_cpy_4d"],
+            binop_f32=kd["go_binop_f32"],
+            unary_f32=kd["go_unary_f32"],
+            rms_norm_f32=kd["go_rms_norm_f32"],
+            rope_f32=kd["go_rope_f32"],
+            get_rows=kd["go_get_rows"],
+            paged_kv_scatter=kd["go_paged_kv_scatter"],
+            flash_attn_f32=kd["go_flash_attn_f32"],
+            moe_topk_softmax=kd["go_moe_topk_softmax"],
+            moe_routed_gemv_bf16=kd["go_moe_routed_gemv_bf16"],
+            moe_combine_f32=kd["go_moe_combine_f32"],
+        )
+        arr_t = _GoVllmLayer * c.num_hidden_layers
+        self._c_layers = arr_t(
+            *[
+                _GoVllmLayer(
+                    in_norm_va=lw.in_norm_va,
+                    post_norm_va=lw.post_norm_va,
+                    qkv_w_va=lw.qkv_w_va,
+                    qkv_w_sc_va=lw.qkv_w_sc_va,
+                    qkv_b_va=lw.qkv_b_va,
+                    q_norm_va=lw.q_norm_va,
+                    k_norm_va=lw.k_norm_va,
+                    o_w_va=lw.o_w_va,
+                    o_w_sc_va=lw.o_w_sc_va,
+                    gu_w_va=lw.gu_w_va,
+                    gu_w_sc_va=lw.gu_w_sc_va,
+                    down_w_va=lw.down_w_va,
+                    down_w_sc_va=lw.down_w_sc_va,
+                    k_pool_va=self.k_pool_va[i],
+                    v_pool_va=self.v_pool_va[i],
+                    is_moe_layer=1 if lw.is_moe_layer else 0,
+                    pad0=0,
+                    router_w_va=lw.router_w_va,
+                    experts_gu_3d_va=lw.experts_gu_3d_va,
+                    experts_down_3d_va=lw.experts_down_3d_va,
+                )
+                for i, lw in enumerate(self.layers)
+            ]
+        )
 
-    # ------------------------------------------------------------------
-    # Persistent .gplan decode bucketing + ephemeral prefill/mixed + MoE execution
-    # ------------------------------------------------------------------
-    def _get_or_compile_decode_plan(self, B: int) -> Optional[int]:
-        if not self.use_gplan_cache or _FAST_C_LIB is None or self._c_state is None:
+    def _get_or_compile_decode_plan(self, T_bucket: int) -> Optional[int]:
+        if not self.use_gplan_cache or self.tp_comm or _FAST_C_LIB is None or self._c_state is None:
             return None
-        plan = self._decode_plans.get(B)
+        plan = self._decode_plans.get(T_bucket)
         if plan is not None:
             return plan
         p = _FAST_C_LIB.go_vllm_compile_decode_plan(
-            self.dev.graph,
+            self.graph,
             ctypes.byref(self._c_state),
             ctypes.byref(self._c_kernels),
             self._c_layers,
-            B,
+            int(T_bucket),
         )
         if p:
             self.dev.register_plan(int(p))
-            self._decode_plans[B] = int(p)
+            self._decode_plans[T_bucket] = int(p)
             return int(p)
         return None
 
-    def execute_batch(self, reqs: Sequence[PagedBatchReqSpec]) -> np.ndarray:
-        """Execute a paged batch (prefill, prefix-cached prefill, decode, or mixed) on Gaudi2."""
+    def execute_batch(
+        self,
+        reqs: Sequence[PagedBatchReqSpec],
+        return_all_logits: bool = False,
+    ) -> np.ndarray:
+        """Execute a paged batch (prefill with MME FA2, decode/MTP .gplan, TP, or Fused MoE) on Gaudi2."""
         if not reqs:
             return np.empty((0, self.cfg.vocab_size), dtype=np.float32)
 
@@ -631,6 +733,7 @@ class GaudiOpenTransformerEngine:
         req_idx_list: List[int] = []
         slot_map_list: List[int] = []
         last_indices: List[int] = []
+        spans = (_GoVllmReqSpan * B)()
         block_tables = np.zeros((B, self.max_blocks_per_seq), dtype=np.int32)
 
         for r_idx, r in enumerate(reqs):
@@ -639,6 +742,7 @@ class GaudiOpenTransformerEngine:
                 block_tables[r_idx, bi] = int(r.block_ids[bi])
             off = len(tok_list)
             t_r = len(r.token_ids)
+            spans[r_idx] = _GoVllmReqSpan(tok_off=off, q_len=t_r, start_pos=r.start_pos, req_idx=r_idx)
             for j in range(t_r):
                 pos = r.start_pos + j
                 phys_blk = int(r.block_ids[pos >> bsh])
@@ -650,8 +754,9 @@ class GaudiOpenTransformerEngine:
 
         T = len(tok_list)
         assert T <= self.max_batch_tokens, f"Batch tokens {T} > max_batch_tokens {self.max_batch_tokens}"
+        n_logits = T if return_all_logits else B
+        assert n_logits <= self.max_logit_rows, f"n_logits {n_logits} > max_logit_rows {self.max_logit_rows}"
 
-        # H2D small dynamic metadata vectors (< 4 KB for typical decode batches!)
         self.dev.h2d(self.tok_ids_va, np.asarray(tok_list, dtype=np.int32))
         self.dev.h2d(self.pos_va, np.asarray(pos_list, dtype=np.int32))
         self.dev.h2d(self.slot_mapping_va, np.asarray(slot_map_list, dtype=np.int32))
@@ -660,257 +765,38 @@ class GaudiOpenTransformerEngine:
         attn_meta[1, :] = req_idx_list
         self.dev.h2d(self.attn_meta_va, attn_meta)
         self.dev.h2d(self.block_tables_va, block_tables)
-        if T != B:
+        if T != n_logits:
             self.dev.h2d(self.last_idx_va, np.asarray(last_indices, dtype=np.int32))
 
-        if self.is_moe:
-            return self._execute_moe_batch(B, T)
+        assert _FAST_C_LIB is not None and self._c_state is not None
 
-        assert _FAST_C_LIB is not None and self._c_state is not None, "libgaudi_open_vllm.so missing"
-
-        # Fast path: Pure decode (T == B) -> ZERO-REBUILD persistent compiled HBM .gplan!
-        if T == B:
-            plan = self._get_or_compile_decode_plan(B)
+        # Fast path: Decode (T == B) OR MTP speculative verification (T == n_logits, small T <= 64)
+        # Compiles into a SINGLE persistent HBM .gplan for BOTH Dense AND Sparse MoE models!
+        if T == n_logits and T <= 64 and not self.tp_comm:
+            plan = self._get_or_compile_decode_plan(T)
             if plan is not None:
                 self.last_exec_us = self.dev.plan_exec(plan)
-                logits = np.empty((B, self.cfg.vocab_size), dtype=np.float32)
+                logits = np.empty((n_logits, self.cfg.vocab_size), dtype=np.float32)
                 self.dev.d2h(self.logits_va, logits)
                 return logits
 
-        # Prefill / chunked prefill / mixed batch -> single-CS C builder
         hw_us = ctypes.c_double(0.0)
-        rc = _FAST_C_LIB.go_vllm_execute_step(
+        rc = _FAST_C_LIB.go_vllm_execute_step_v2(
             self.dev.handle,
-            self.dev.graph,
+            self.graph,
             ctypes.byref(self._c_state),
             ctypes.byref(self._c_kernels),
             self._c_layers,
+            spans,
             B,
             T,
+            n_logits,
+            ctypes.c_void_p(self.tp_comm) if self.tp_comm else None,
             ctypes.byref(hw_us),
         )
         if rc != 0:
-            raise RuntimeError(f"go_vllm_execute_step failed (rc={rc})")
+            raise RuntimeError(f"go_vllm_execute_step_v2 failed (rc={rc})")
         self.last_exec_us = float(hw_us.value)
-        logits = np.empty((B, self.cfg.vocab_size), dtype=np.float32)
-        self.dev.d2h(self.logits_va, logits)
-        return logits
-
-    # ------------------------------------------------------------------
-    # Generic Sparse MoE Executor (Mixtral / Qwen2-MoE / Qwen3-MoE)
-    # ------------------------------------------------------------------
-    def _emit_cast_bf16(self, src_va: int, dst_va: int, ne0: int, rows: int, dep: GoSig) -> GoSig:
-        op = GoTpcOp()
-        op.tensors[0] = make_td(src_va, GO_DT_FP32, [ne0, rows])
-        op.tensors[1] = make_td(dst_va, GO_DT_BF16, [ne0, rows])
-        op.n_tensors = 2
-        op.srf[0] = ne0
-        op.grid[0] = rows
-        op.grid[1] = 1
-        return self.dev.emit_tpc("go_cast_f32_bf16", op, dep)
-
-    def _emit_mme_bf16(self, a_va: int, b_va: int, c_va: int, M: int, N: int, K: int, dep: GoSig) -> GoSig:
-        cfg = GoGemmCfg()
-        cfg.M = M; cfg.N = N; cfg.K = K; cfg.batch = 1
-        cfg.dt_in = GO_DT_BF16; cfg.dt_out = GO_DT_FP32
-        cfg.trans_a = False; cfg.trans_b = True
-        cfg.base_a = a_va; cfg.base_b = b_va; cfg.base_c = c_va; cfg.split_k = 1
-        return self.dev.emit_mme(cfg, dep)
-
-    def _emit_rms_mul(self, x_va: int, w_va: int, out_va: int, ne0: int, rows: int, eps: float, dep: GoSig) -> GoSig:
-        op = GoTpcOp()
-        op.tensors[0] = make_td(x_va, GO_DT_FP32, [ne0, rows])
-        op.tensors[1] = make_td(out_va, GO_DT_FP32, [ne0, rows])
-        op.n_tensors = 2
-        op.srf[0] = ne0; op.srf[1] = f32_bits(eps); op.srf[2] = 0
-        op.grid[0] = rows; op.grid[1] = 1
-        s = self.dev.emit_tpc("go_rms_norm_f32", op, dep)
-        mul = GoTpcOp()
-        mul.tensors[0] = make_td(out_va, GO_DT_FP32, [ne0, rows, 1, 1])
-        mul.tensors[1] = make_td(w_va, GO_DT_FP32, [ne0, 1, 1, 1])
-        mul.tensors[2] = make_td(out_va, GO_DT_FP32, [ne0, rows, 1, 1])
-        mul.n_tensors = 3
-        mul.srf[0] = ne0; mul.srf[1] = rows; mul.srf[2] = 1; mul.srf[3] = 1
-        mul.srf[4] = ne0; mul.srf[5] = 1; mul.srf[6] = 1; mul.srf[7] = 1; mul.srf[8] = 2
-        mul.grid[0] = rows; mul.grid[1] = 1
-        return self.dev.emit_tpc("go_binop_f32", mul, s)
-
-    def _emit_add(self, a_va: int, b_va: int, out_va: int, d0: int, d1: int, b1: int, dep: GoSig) -> GoSig:
-        op = GoTpcOp()
-        op.tensors[0] = make_td(a_va, GO_DT_FP32, [d0, d1, 1, 1])
-        op.tensors[1] = make_td(b_va, GO_DT_FP32, [d0, b1, 1, 1])
-        op.tensors[2] = make_td(out_va, GO_DT_FP32, [d0, d1, 1, 1])
-        op.n_tensors = 3
-        op.srf[0] = d0; op.srf[1] = d1; op.srf[2] = 1; op.srf[3] = 1
-        op.srf[4] = d0; op.srf[5] = b1; op.srf[6] = 1; op.srf[7] = 1; op.srf[8] = 0
-        op.grid[0] = d1; op.grid[1] = 1
-        return self.dev.emit_tpc("go_binop_f32", op, dep)
-
-    def _execute_moe_batch(self, B: int, T: int) -> np.ndarray:
-        """Execute Sparse MoE CausalLM layers on Gaudi2 using libgaudi_open.so."""
-        c = self.cfg
-        H, I_moe = c.hidden_size, c.moe_intermediate_size
-        n_q, n_kv, hd = c.num_attention_heads, c.num_key_value_heads, c.head_dim
-        q_dim, kv_dim = n_q * hd, n_kv * hd
-        n_qkv = q_dim + 2 * kv_dim
-        inv_sqrt_hd = 1.0 / math.sqrt(float(hd))
-        self.last_exec_us = 0.0
-
-        # Embedding lookup
-        self.dev.graph_reset()
-        op = GoTpcOp()
-        op.tensors[0] = make_td(self.embed_va, GO_DT_BF16, [H, c.vocab_size, 1, 1])
-        op.tensors[1] = make_td(self.tok_ids_va, GO_DT_INT32, [T, 1, 1, 1])
-        op.tensors[2] = make_td(self.h_va, GO_DT_FP32, [H, T, 1, 1])
-        op.n_tensors = 3
-        op.srf[0] = H; op.srf[1] = T; op.srf[2] = 1; op.srf[3] = 1; op.srf[4] = 1
-        op.srf[5] = 1; op.srf[6] = H * 2; op.srf[7] = c.vocab_size
-        op.grid[0] = T; op.grid[1] = 1
-        sig = self.dev.emit_tpc("go_get_rows", op, GoSig(0, 0))
-
-        for l_idx, lw in enumerate(self.layers):
-            # Attention + Post-Norm + Router logits in 1 CS
-            sig = self._emit_rms_mul(self.h_va, lw.in_norm_va, self.h_norm_va, H, T, c.rms_norm_eps, sig)
-            sig = self._emit_cast_bf16(self.h_norm_va, self.h_act_va, H, T, sig)
-            sig = self._emit_mme_bf16(self.h_act_va, lw.qkv_w_va, self.qkv_va, T, n_qkv, H, sig)
-            if lw.qkv_b_va:
-                sig = self._emit_add(self.qkv_va, lw.qkv_b_va, self.qkv_va, n_qkv, T, 1, sig)
-
-            for src_off, dst_va, nh in ((0, self.q_va, n_q), (q_dim * 4, self.k_va, n_kv), ((q_dim + kv_dim) * 4, self.v_va, n_kv)):
-                cp = GoTpcOp()
-                cp.tensors[0] = make_td(self.qkv_va + src_off, GO_DT_FP32, [hd, nh, T, 1], [1, hd, n_qkv, n_qkv * T])
-                cp.tensors[1] = make_td(dst_va, GO_DT_FP32, [hd, nh, T, 1])
-                cp.n_tensors = 2
-                cp.srf[0] = hd; cp.srf[1] = nh; cp.srf[2] = T; cp.srf[3] = 1
-                cp.srf[6] = 1; cp.srf[7] = 1; cp.grid[0] = nh * T; cp.grid[1] = 1
-                sig = self.dev.emit_tpc("go_cpy_4d", cp, sig)
-
-            if lw.q_norm_va:
-                sig = self._emit_rms_mul(self.q_va, lw.q_norm_va, self.q_va, hd, n_q * T, c.rms_norm_eps, sig)
-            if lw.k_norm_va:
-                sig = self._emit_rms_mul(self.k_va, lw.k_norm_va, self.k_va, hd, n_kv * T, c.rms_norm_eps, sig)
-
-            for x_va, nh in ((self.q_va, n_q), (self.k_va, n_kv)):
-                rp = GoTpcOp()
-                rp.tensors[0] = make_td(x_va, GO_DT_FP32, [hd, nh, T, 1])
-                rp.tensors[1] = make_td(self.pos_va, GO_DT_INT32, [T, 1, 1, 1])
-                rp.tensors[2] = rp.tensors[1]; rp.tensors[3] = rp.tensors[0]
-                rp.n_tensors = 4
-                rp.srf[0] = hd; rp.srf[1] = nh; rp.srf[2] = T; rp.srf[3] = 1; rp.srf[4] = hd
-                rp.srf[5] = 2; rp.srf[6] = f32_bits(c.rope_theta); rp.srf[7] = f32_bits(1.0); rp.srf[9] = f32_bits(1.0)
-                rp.grid[0] = nh * T; rp.grid[1] = 1
-                sig = self.dev.emit_tpc("go_rope_f32", rp, sig)
-
-            sc = GoTpcOp()
-            sc.tensors[0] = make_td(self.k_va, GO_DT_FP32, [hd, n_kv, T, 1])
-            sc.tensors[1] = make_td(self.v_va, GO_DT_FP32, [hd, n_kv, T, 1])
-            sc.tensors[2] = make_td(self.slot_mapping_va, GO_DT_INT32, [T, 1, 1, 1])
-            sc.tensors[3] = make_td(self.k_pool_va[l_idx], GO_DT_BF16, [hd, self.block_size, n_kv, self.num_blocks])
-            sc.tensors[4] = make_td(self.v_pool_va[l_idx], GO_DT_BF16, [hd, self.block_size, n_kv, self.num_blocks])
-            sc.n_tensors = 5
-            sc.srf[0] = hd; sc.srf[1] = n_kv; sc.srf[2] = T; sc.srf[3] = self.block_size; sc.srf[4] = self.block_shift
-            sc.grid[0] = n_kv * T; sc.grid[1] = 1
-            sig = self.dev.emit_tpc("go_paged_kv_scatter", sc, sig)
-
-            fa = GoTpcOp()
-            fa.tensors[0] = make_td(self.q_va, GO_DT_FP32, [hd, n_q, T, 1])
-            fa.tensors[1] = make_td(self.k_pool_va[l_idx], GO_DT_BF16, [hd, self.block_size, n_kv, self.num_blocks])
-            fa.tensors[2] = make_td(self.v_pool_va[l_idx], GO_DT_BF16, [hd, self.block_size, n_kv, self.num_blocks])
-            fa.tensors[3] = make_td(self.attn_meta_va, GO_DT_INT32, [T, 2, 1, 1])
-            fa.tensors[4] = make_td(self.block_tables_va, GO_DT_INT32, [self.max_blocks_per_seq, self.max_num_seqs, 1, 1])
-            fa.tensors[5] = make_td(self.attn_out_va, GO_DT_FP32, [hd, n_q, T, 1])
-            fa.n_tensors = 6
-            fa.srf[0] = hd; fa.srf[1] = T; fa.srf[2] = self.block_size
-            fa.srf[3] = n_q; fa.srf[4] = n_kv; fa.srf[5] = self.block_shift
-            fa.srf[6] = 1; fa.srf[7] = 1; fa.srf[11] = f32_bits(inv_sqrt_hd)
-            fa.grid[0] = n_q * T; fa.grid[1] = 1
-            sig = self.dev.emit_tpc("go_flash_attn_f32", fa, sig)
-
-            sig = self._emit_cast_bf16(self.attn_out_va, self.h_act_va, q_dim, T, sig)
-            sig = self._emit_mme_bf16(self.h_act_va, lw.o_w_va, self.o_out_va, T, H, q_dim, sig)
-            sig = self._emit_add(self.h_va, self.o_out_va, self.h_va, H, T, T, sig)
-
-            sig = self._emit_rms_mul(self.h_va, lw.post_norm_va, self.h_norm_va, H, T, c.rms_norm_eps, sig)
-            sig = self._emit_cast_bf16(self.h_norm_va, self.h_act_va, H, T, sig)
-            sig = self._emit_mme_bf16(self.h_act_va, lw.router_w_va, self.router_logits_va, T, c.num_experts, H, sig)
-            self.last_exec_us += self.dev.run_once(sig)
-
-            # Top-k routing + active expert MMEs on Gaudi2
-            rlogits = np.empty((T, c.num_experts), dtype=np.float32)
-            self.dev.d2h(self.router_logits_va, rlogits)
-            rm = rlogits - np.max(rlogits, axis=-1, keepdims=True)
-            rprobs = np.exp(rm)
-            rprobs /= np.sum(rprobs, axis=-1, keepdims=True)
-            k = c.num_experts_per_tok
-            topk_idx = np.argsort(-rprobs, axis=-1)[:, :k]
-            topk_w = np.take_along_axis(rprobs, topk_idx, axis=-1)
-            if c.norm_topk_prob:
-                topk_w = topk_w / np.sum(topk_w, axis=-1, keepdims=True)
-
-            # Group tokens by active expert and run each active expert on 4-DCORE MME!
-            h_cur = np.empty((T, H), dtype=np.float32)
-            self.dev.d2h(self.h_va, h_cur)
-            moe_acc = np.zeros((T, H), dtype=np.float32)
-
-            expert_toks: Dict[int, List[Tuple[int, float]]] = {}
-            for ti in range(T):
-                for ki in range(k):
-                    eid = int(topk_idx[ti, ki])
-                    expert_toks.setdefault(eid, []).append((ti, float(topk_w[ti, ki])))
-
-            for eid, pairs in expert_toks.items():
-                t_indices = [p[0] for p in pairs]
-                m_e = len(t_indices)
-                idx_va = self.dev.scratch_alloc(m_e * 4, 256)
-                self.dev.h2d(idx_va, np.asarray(t_indices, dtype=np.int32))
-                self.dev.graph_reset()
-                g_op = GoTpcOp()
-                g_op.tensors[0] = make_td(self.h_norm_va, GO_DT_FP32, [H, T, 1, 1])
-                g_op.tensors[1] = make_td(idx_va, GO_DT_INT32, [m_e, 1, 1, 1])
-                g_op.tensors[2] = make_td(self.o_out_va, GO_DT_FP32, [H, m_e, 1, 1])
-                g_op.n_tensors = 3
-                g_op.srf[0] = H; g_op.srf[1] = m_e; g_op.srf[2] = 1; g_op.srf[3] = 1; g_op.srf[4] = 1
-                g_op.srf[5] = 0; g_op.srf[6] = H * 4; g_op.srf[7] = T
-                g_op.grid[0] = m_e; g_op.grid[1] = 1
-                es = self.dev.emit_tpc("go_get_rows", g_op, GoSig(0, 0))
-                es = self._emit_cast_bf16(self.o_out_va, self.h_act_va, H, m_e, es)
-                es = self._emit_mme_bf16(self.h_act_va, lw.expert_gu_va[eid], self.gu_va, m_e, 2 * I_moe, H, es)
-                glu = GoTpcOp()
-                glu.tensors[0] = make_td(self.gu_va, GO_DT_FP32, [2 * I_moe, m_e])
-                glu.tensors[1] = make_td(self.mlp_mid_va, GO_DT_FP32, [I_moe, m_e])
-                glu.n_tensors = 2; glu.srf[0] = I_moe; glu.srf[1] = 12; glu.grid[0] = m_e; glu.grid[1] = 1
-                es = self.dev.emit_tpc("go_unary_f32", glu, es)
-                es = self._emit_cast_bf16(self.mlp_mid_va, self.h_act_va, I_moe, m_e, es)
-                es = self._emit_mme_bf16(self.h_act_va, lw.expert_down_va[eid], self.o_out_va, m_e, H, I_moe, es)
-                self.last_exec_us += self.dev.run_once(es)
-                self.dev.scratch_reset()
-                e_out = np.empty((m_e, H), dtype=np.float32)
-                self.dev.d2h(self.o_out_va, e_out)
-                for row_i, (ti, wt) in enumerate(pairs):
-                    moe_acc[ti] += wt * e_out[row_i]
-
-            h_cur += moe_acc
-            self.dev.h2d(self.h_va, h_cur)
-            self.dev.graph_reset()
-            sig = GoSig(0, 0)
-
-        # Final norm + LM head
-        if T == B:
-            sig = self._emit_rms_mul(self.h_va, self.final_norm_va, self.last_h_va, H, B, c.rms_norm_eps, sig)
-        else:
-            g_op = GoTpcOp()
-            g_op.tensors[0] = make_td(self.h_va, GO_DT_FP32, [H, T, 1, 1])
-            g_op.tensors[1] = make_td(self.last_idx_va, GO_DT_INT32, [B, 1, 1, 1])
-            g_op.tensors[2] = make_td(self.last_h_va, GO_DT_FP32, [H, B, 1, 1])
-            g_op.n_tensors = 3
-            g_op.srf[0] = H; g_op.srf[1] = B; g_op.srf[2] = 1; g_op.srf[3] = 1; g_op.srf[4] = 1
-            g_op.srf[5] = 0; g_op.srf[6] = H * 4; g_op.srf[7] = T
-            g_op.grid[0] = B; g_op.grid[1] = 1
-            sig = self.dev.emit_tpc("go_get_rows", g_op, sig)
-            sig = self._emit_rms_mul(self.last_h_va, self.final_norm_va, self.last_h_va, H, B, c.rms_norm_eps, sig)
-        sig = self._emit_cast_bf16(self.last_h_va, self.h_act_va, H, B, sig)
-        sig = self._emit_mme_bf16(self.h_act_va, self.lm_head_va, self.logits_va, B, c.vocab_size, H, sig)
-        self.last_exec_us += self.dev.run_once(sig)
-        logits = np.empty((B, c.vocab_size), dtype=np.float32)
+        logits = np.empty((n_logits, self.cfg.vocab_size), dtype=np.float32)
         self.dev.d2h(self.logits_va, logits)
         return logits

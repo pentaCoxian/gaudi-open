@@ -24,16 +24,6 @@ static inline float256 go_pack_x32_s4(float64 x_lin)
 	return r;
 }
 
-static inline unsigned int go_q4k_sc(int j, const unsigned int sc[12])
-{
-	return (j < 4) ? (sc[j] & 63u) : ((sc[j + 4] & 0xFu) | ((sc[j - 4] >> 6) << 4));
-}
-
-static inline unsigned int go_q4k_min(int j, const unsigned int sc[12])
-{
-	return (j < 4) ? (sc[j + 4] & 63u) : ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
-}
-
 void main(tensor W, tensor X, tensor Y,
 	  int K, int N, int M, int a2, int a3, int b2, int b3)
 {
@@ -71,15 +61,28 @@ void main(tensor W, tensor X, tensor Y,
 				const int kbase = b << 8;
 				const float d    = go_fp16_to_f32_s(go_ld_u16(gen_addr((int5){boff,     n, j2, j3, 0}, W)));
 				const float dmin = go_fp16_to_f32_s(go_ld_u16(gen_addr((int5){boff + 2, n, j2, j3, 0}, W)));
-				unsigned int sc[12];
-				for (int s = 0; s < 12; ++s)
-					sc[s] = go_ld_u8(gen_addr((int5){boff + 4 + s, n, j2, j3, 0}, W));
 
 				for (int c = 0; c < 4; ++c) {
-					const unsigned int s_lo = go_q4k_sc(2 * c, sc);
-					const unsigned int m_lo = go_q4k_min(2 * c, sc);
-					const unsigned int s_hi = go_q4k_sc(2 * c + 1, sc);
-					const unsigned int m_hi = go_q4k_min(2 * c + 1, sc);
+					const int j0 = 2 * c;
+					const int j1 = 2 * c + 1;
+					unsigned int s_lo, m_lo, s_hi, m_hi;
+					if (c < 2) {
+						s_lo = go_ld_u8(gen_addr((int5){boff + 4 + j0,     n, j2, j3, 0}, W)) & 63u;
+						m_lo = go_ld_u8(gen_addr((int5){boff + 4 + j0 + 4, n, j2, j3, 0}, W)) & 63u;
+						s_hi = go_ld_u8(gen_addr((int5){boff + 4 + j1,     n, j2, j3, 0}, W)) & 63u;
+						m_hi = go_ld_u8(gen_addr((int5){boff + 4 + j1 + 4, n, j2, j3, 0}, W)) & 63u;
+					} else {
+						const unsigned int b0_a = go_ld_u8(gen_addr((int5){boff + 4 + j0 + 4, n, j2, j3, 0}, W));
+						const unsigned int b0_b = go_ld_u8(gen_addr((int5){boff + 4 + j0 - 4, n, j2, j3, 0}, W));
+						const unsigned int b0_c = go_ld_u8(gen_addr((int5){boff + 4 + j0,     n, j2, j3, 0}, W));
+						s_lo = (b0_a & 0xFu) | ((b0_b >> 6) << 4);
+						m_lo = (b0_a >> 4)   | ((b0_c >> 6) << 4);
+						const unsigned int b1_a = go_ld_u8(gen_addr((int5){boff + 4 + j1 + 4, n, j2, j3, 0}, W));
+						const unsigned int b1_b = go_ld_u8(gen_addr((int5){boff + 4 + j1 - 4, n, j2, j3, 0}, W));
+						const unsigned int b1_c = go_ld_u8(gen_addr((int5){boff + 4 + j1,     n, j2, j3, 0}, W));
+						s_hi = (b1_a & 0xFu) | ((b1_b >> 6) << 4);
+						m_hi = (b1_a >> 4)   | ((b1_c >> 6) << 4);
+					}
 
 					const float64 xlo_v = v_f32_ld_tnsr_b((int5){kbase + c * 64,      m, i2, i3, 0}, X);
 					const float64 xhi_v = v_f32_ld_tnsr_b((int5){kbase + c * 64 + 32, m, i2, i3, 0}, X);

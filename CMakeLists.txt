@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(gaudi-open VERSION 0.1.0 LANGUAGES C CXX)
+project(gaudi-open VERSION 0.2.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -87,7 +87,7 @@ target_compile_definitions(gaudi_open PRIVATE
     GO_DEFAULT_KERNELS_INSTALL_DIR="${CMAKE_INSTALL_FULL_DATADIR}/gaudi-open/kernels"
 )
 
-target_link_libraries(gaudi_open PRIVATE m pthread rt)
+target_link_libraries(gaudi_open PRIVATE m pthread rt ${CMAKE_DL_LIBS})
 
 set_target_properties(gaudi_open PROPERTIES
     VERSION ${PROJECT_VERSION}
@@ -109,6 +109,11 @@ if(GAUDI_OPEN_BUILD_TESTS)
     target_link_libraries(go_test_kernels PRIVATE gaudi_open m pthread)
     target_compile_options(go_test_kernels PRIVATE -O2 -Wall -Wextra)
     add_test(NAME go_test_kernels COMMAND go_test_kernels)
+
+    add_executable(go_test_v02 tests/go_test_v02.cpp)
+    target_link_libraries(go_test_v02 PRIVATE gaudi_open m pthread)
+    target_compile_options(go_test_v02 PRIVATE -O2 -Wall -Wextra)
+    add_test(NAME go_test_v02 COMMAND go_test_v02)
 endif()
 
 # Install & package config

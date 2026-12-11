@@ -2,8 +2,9 @@
 """vLLM V1 ModelRunner with True PagedAttention, APC, and persistent .gplan decode caching."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -55,15 +56,38 @@ class _DummyGaudiModule(nn.Module):
 class GaudiOpenModelRunner:
     """Executes vLLM V1 paged batches on Gaudi2 via standalone libgaudi_open.so."""
 
-    def __init__(self, vllm_config: "VllmConfig", dev: GaudiOpenDevice):
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        dev: GaudiOpenDevice,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        tp_comm: int = 0,
+    ):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
         self.dev = dev
+        self.tp_rank = int(tp_rank)
+        self.tp_size = int(tp_size)
 
-        self.engine = GaudiOpenTransformerEngine(dev, self.model_config.model)
+        self.engine = GaudiOpenTransformerEngine(
+            dev,
+            self.model_config.model,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_comm=tp_comm,
+        )
         self.model = _DummyGaudiModule(self.engine)
+
+        # v0.2 MTP / Speculative Decoding k (0 = disabled; 1..4 via GAUDI_OPEN_MTP_K or speculative_config)
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        env_k = int(os.environ.get("GAUDI_OPEN_MTP_K", "0") or "0")
+        cfg_k = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0) if spec_cfg is not None else 0
+        self.mtp_k: int = max(0, min(4, env_k or cfg_k))
+        self.mtp_total_drafted: int = 0
+        self.mtp_total_accepted: int = 0
 
         self._reqs: Dict[str, _ReqState] = {}
         self._pending_req_ids: List[str] = []
@@ -88,7 +112,7 @@ class GaudiOpenModelRunner:
         return {
             f"model.layers.{i}": FullAttentionSpec(
                 block_size=block_size,
-                num_kv_heads=c.num_key_value_heads,
+                num_kv_heads=self.engine.local_num_kv_heads,
                 head_size=c.head_dim,
                 dtype=torch.bfloat16,
             )
@@ -195,6 +219,17 @@ class GaudiOpenModelRunner:
         if not ordered_req_ids:
             return EMPTY_MODEL_RUNNER_OUTPUT
 
+        # v0.2 MTP k-token lossless speculative decode path (pure decode batch with compiled .gplan verifier!)
+        if (
+            self.mtp_k > 0
+            and not scheduler_output.has_structured_output_requests
+            and all(int(scheduler_output.num_scheduled_tokens[rid]) == 1 for rid in ordered_req_ids)
+            and all(self._reqs[rid].num_computed_tokens >= self._reqs[rid].num_prompt_tokens for rid in ordered_req_ids)
+        ):
+            out = self._execute_mtp_decode_batch(ordered_req_ids)
+            if out is not None:
+                return out
+
         batch_specs: List[PagedBatchReqSpec] = []
         sample_mask: List[bool] = []
         for req_id in ordered_req_ids:
@@ -225,6 +260,97 @@ class GaudiOpenModelRunner:
             return None
 
         return self._finish_sampling(ordered_req_ids, logits, sample_mask, grammar_output=None)
+
+    # ------------------------------------------------------------------
+    # v0.2 MTP Multi-Token Speculative Verification (lossless k=1..4 in 1 .gplan CS)
+    # ------------------------------------------------------------------
+    def _draft_mtp_tokens(self, st: _ReqState, k: int) -> List[int]:
+        """Prompt-lookup / suffix n-gram drafter (returns up to k candidate tokens, zero extra forward cost)."""
+        seq = st.all_token_ids
+        n = len(seq)
+        if n < 2:
+            return []
+        for ng in (4, 3, 2, 1):
+            if n < ng + 1:
+                continue
+            pat = seq[n - ng : n]
+            for pos in range(n - ng - 1, -1, -1):
+                if seq[pos : pos + ng] == pat:
+                    avail = min(k, n - (pos + ng))
+                    if avail > 0:
+                        return list(seq[pos + ng : pos + ng + avail])
+        return []
+
+    def _execute_mtp_decode_batch(self, ordered_req_ids: List[str]) -> Optional[ModelRunnerOutput]:
+        """Verify [t_0, d_1, ..., d_k] per request in ONE compiled .gplan forward pass (exact lossless)."""
+        k = self.mtp_k
+        bs = self.engine.block_size
+        bsh = self.engine.block_shift
+        max_len = int(self.model_config.max_model_len)
+
+        drafts: List[List[int]] = []
+        batch_specs: List[PagedBatchReqSpec] = []
+        any_draft = False
+        for rid in ordered_req_ids:
+            st = self._reqs[rid]
+            start_pos = st.num_computed_tokens
+            # Only draft tokens that fit inside already-allocated KV blocks and max_model_len
+            max_cap = min(max_len, len(st.block_ids) * bs) - start_pos - 1
+            allow_k = min(k, max(0, max_cap))
+            sp = st.sampling_params
+            is_greedy = (sp is None or float(getattr(sp, "temperature", 0.0)) <= 1e-6)
+            if allow_k > 0 and is_greedy and (sp is None or sp.logprobs is None):
+                cand = self._draft_mtp_tokens(st, allow_k)
+                if cand:
+                    any_draft = True
+            else:
+                cand = []
+            drafts.append(cand)
+            toks = [st.all_token_ids[start_pos]] + cand
+            batch_specs.append(
+                PagedBatchReqSpec(
+                    token_ids=toks,
+                    start_pos=start_pos,
+                    block_ids=st.block_ids,
+                )
+            )
+
+        if not any_draft:
+            return None
+
+        all_logits = self.engine.execute_batch(batch_specs, return_all_logits=True)
+        sampled_token_ids: List[List[int]] = []
+        row_off = 0
+        for i, rid in enumerate(ordered_req_ids):
+            st = self._reqs[rid]
+            cand = drafts[i]
+            n_toks = 1 + len(cand)
+            self.mtp_total_drafted += len(cand)
+
+            accepted: List[int] = []
+            for j in range(n_toks):
+                pred_tok, _ = self._sample_one(all_logits[row_off + j], st)
+                accepted.append(pred_tok)
+                if j < len(cand):
+                    if pred_tok == cand[j]:
+                        self.mtp_total_accepted += 1
+                    else:
+                        break
+            row_off += n_toks
+
+            # Advance num_computed_tokens by exact accepted count (rejected tail KV slots are overwritten next step)
+            st.num_computed_tokens += len(accepted)
+            for tok in accepted:
+                st.all_token_ids.append(tok)
+                st.output_token_counts[tok] = st.output_token_counts.get(tok, 0) + 1
+            sampled_token_ids.append(accepted)
+
+        return ModelRunnerOutput(
+            req_ids=ordered_req_ids,
+            req_id_to_index={rid: i for i, rid in enumerate(ordered_req_ids)},
+            sampled_token_ids=sampled_token_ids,
+            logprobs=None,
+        )
 
     def sample_tokens(self, grammar_output: Optional["GrammarOutput"]) -> ModelRunnerOutput:
         assert self._pending_logits is not None

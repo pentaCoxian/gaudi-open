@@ -55,28 +55,30 @@ void main(tensor W, tensor X, tensor Y,
 					const int ql_off = boff + h * 64;
 					const int qh_off = boff + 128 + h * 32;
 					const int sc_off = boff + 192 + h * 8;
-					float sc[8];
-					for (int s = 0; s < 8; ++s)
-						sc[s] = d * (float)go_ld_i8(gen_addr((int5){sc_off + s, n, j2, j3, 0}, W));
-
 					const float64 x0 = v_f32_ld_tnsr_b((int5){kbase + h * 128,      m, i2, i3, 0}, X);
 					const float64 x1 = v_f32_ld_tnsr_b((int5){kbase + h * 128 + 64, m, i2, i3, 0}, X);
 					float64 w0 = 0.0f, w1 = 0.0f;
-					for (int l = 0; l < 32; ++l) {
-						const int is = l >> 4;
-						const unsigned int ql0 = go_ld_u8(gen_addr((int5){ql_off + l,      n, j2, j3, 0}, W));
-						const unsigned int ql1 = go_ld_u8(gen_addr((int5){ql_off + l + 32, n, j2, j3, 0}, W));
-						const unsigned int qh  = go_ld_u8(gen_addr((int5){qh_off + l,      n, j2, j3, 0}, W));
+					for (int is = 0; is < 2; ++is) {
+						const float sc0 = d * (float)go_ld_i8(gen_addr((int5){sc_off + is + 0, n, j2, j3, 0}, W));
+						const float sc2 = d * (float)go_ld_i8(gen_addr((int5){sc_off + is + 2, n, j2, j3, 0}, W));
+						const float sc4 = d * (float)go_ld_i8(gen_addr((int5){sc_off + is + 4, n, j2, j3, 0}, W));
+						const float sc6 = d * (float)go_ld_i8(gen_addr((int5){sc_off + is + 6, n, j2, j3, 0}, W));
+						for (int ll = 0; ll < 16; ++ll) {
+							const int l = (is << 4) + ll;
+							const unsigned int ql0 = go_ld_u8(gen_addr((int5){ql_off + l,      n, j2, j3, 0}, W));
+							const unsigned int ql1 = go_ld_u8(gen_addr((int5){ql_off + l + 32, n, j2, j3, 0}, W));
+							const unsigned int qh  = go_ld_u8(gen_addr((int5){qh_off + l,      n, j2, j3, 0}, W));
 
-						const int q1 = (int)((ql0 & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32;
-						const int q2 = (int)((ql1 & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32;
-						const int q3 = (int)((ql0 >> 4)   | (((qh >> 4) & 3u) << 4)) - 32;
-						const int q4 = (int)((ql1 >> 4)   | (((qh >> 6) & 3u) << 4)) - 32;
+							const int q1 = (int)((ql0 & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32;
+							const int q2 = (int)((ql1 & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32;
+							const int q3 = (int)((ql0 >> 4)   | (((qh >> 4) & 3u) << 4)) - 32;
+							const int q4 = (int)((ql1 >> 4)   | (((qh >> 6) & 3u) << 4)) - 32;
 
-						w0 = v_f32_sel_eq_i32_b(lane, l,      (float64)(sc[is + 0] * (float)q1), w0);
-						w0 = v_f32_sel_eq_i32_b(lane, l + 32, (float64)(sc[is + 2] * (float)q2), w0);
-						w1 = v_f32_sel_eq_i32_b(lane, l,      (float64)(sc[is + 4] * (float)q3), w1);
-						w1 = v_f32_sel_eq_i32_b(lane, l + 32, (float64)(sc[is + 6] * (float)q4), w1);
+							w0 = v_f32_sel_eq_i32_b(lane, l,      (float64)(sc0 * (float)q1), w0);
+							w0 = v_f32_sel_eq_i32_b(lane, l + 32, (float64)(sc2 * (float)q2), w0);
+							w1 = v_f32_sel_eq_i32_b(lane, l,      (float64)(sc4 * (float)q3), w1);
+							w1 = v_f32_sel_eq_i32_b(lane, l + 32, (float64)(sc6 * (float)q4), w1);
+						}
 					}
 					acc = v_f32_mac_b(w0, x0, acc);
 					acc = v_f32_mac_b(w1, x1, acc);

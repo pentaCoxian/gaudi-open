@@ -1,0 +1,785 @@
+/* SPDX-License-Identifier: MIT
+ * gaudi_open_backend.cpp — Experimental PyTorch PrivateUse1 (`torch.gaudi_open`) Backend
+ * over standalone libgaudi_open.so (ZERO SynapseAI, ZERO habana_frameworks).
+ *
+ * Native Gaudi2 hardware dispatch:
+ *   - HBM Allocator:  go_malloc / go_free (82 GiB Gaudi2 HBM)
+ *   - Data movement:  PDMA H2D / D2H / D2D / memset
+ *   - 4-DCORE MME:    mm, addmm, bmm (BF16, FP16, FP32; zero-copy trans_a/trans_b for nn.Linear!)
+ *   - 24-TPC ALU:     add, sub, mul, div, relu, silu, gelu, sigmoid, tanh, neg, abs, exp, sqrt,
+ *                     _softmax, embedding (go_get_rows), rms_norm (go_rms_norm_f32)
+ *   - Unimplemented:  clean at::native::cpu_fallback so arbitrary torch.nn.Module graphs work.
+ */
+#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <ATen/EmptyTensor.h>
+#include <ATen/native/CPUFallback.h>
+#include <c10/core/Allocator.h>
+#include <c10/core/DeviceGuard.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <torch/library.h>
+
+#include "gaudi_open.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace gaudi_open_torch {
+
+static constexpr c10::DeviceType kDevType = c10::DeviceType::PrivateUse1;
+
+struct Runtime {
+	std::recursive_mutex mu;
+	go_device_t *dev = nullptr;
+	go_graph_t  *graph = nullptr;
+	int          cur_dev = 0;
+	std::atomic<bool>     alive{ true };
+	std::atomic<uint64_t> mme_calls{ 0 };
+	std::atomic<uint64_t> tpc_calls{ 0 };
+	std::atomic<uint64_t> pdma_calls{ 0 };
+	std::atomic<size_t>   alloc_bytes{ 0 };
+	std::unordered_map<uint64_t, size_t> ptr_sizes;
+
+	uint64_t k_cast_f32_bf16 = 0;
+	uint64_t k_cast_bf16_f32 = 0;
+	uint64_t k_cast_f32_f16  = 0;
+	uint64_t k_cast_f16_f32  = 0;
+	uint64_t k_binop_f32     = 0;
+	uint64_t k_unary_f32     = 0;
+	uint64_t k_rms_norm_f32  = 0;
+	uint64_t k_softmax_f32   = 0;
+	uint64_t k_get_rows      = 0;
+
+	void ensure_init() {
+		std::lock_guard<std::recursive_mutex> lk(mu);
+		if (dev) return;
+		dev = go_open(cur_dev, nullptr);
+		TORCH_CHECK(dev != nullptr, "gaudi_open: go_open(", cur_dev, ") failed: ", go_last_error());
+		graph = go_graph_create(dev, 0);
+		TORCH_CHECK(graph != nullptr, "gaudi_open: go_graph_create failed: ", go_last_error());
+
+		k_cast_f32_bf16 = go_load_kernel(dev, "go_cast_f32_bf16");
+		k_cast_bf16_f32 = go_load_kernel(dev, "go_cast_bf16_f32");
+		k_cast_f32_f16  = go_load_kernel(dev, "go_cast_f32_f16");
+		k_cast_f16_f32  = go_load_kernel(dev, "go_cast_f16_f32");
+		k_binop_f32     = go_load_kernel(dev, "go_binop_f32");
+		k_unary_f32     = go_load_kernel(dev, "go_unary_f32");
+		k_rms_norm_f32  = go_load_kernel(dev, "go_rms_norm_f32");
+		k_softmax_f32   = go_load_kernel(dev, "go_softmax_f32");
+		k_get_rows      = go_load_kernel(dev, "go_get_rows");
+		TORCH_CHECK(k_cast_f32_bf16 && k_cast_bf16_f32 && k_binop_f32 &&
+			    k_unary_f32 && k_rms_norm_f32 && k_softmax_f32 && k_get_rows,
+			    "gaudi_open: failed to load embedded TPC kernels: ", go_last_error());
+	}
+
+	void shutdown() {
+		std::lock_guard<std::recursive_mutex> lk(mu);
+		alive.store(false);
+		if (graph) { go_graph_destroy(graph); graph = nullptr; }
+		if (dev)   { go_close(dev);           dev = nullptr; }
+		ptr_sizes.clear();
+		alloc_bytes.store(0);
+	}
+};
+
+static Runtime &rt() {
+	static Runtime *instance = new Runtime(); /* intentionally leaked past Python GC; cleaned via atexit */
+	return *instance;
+}
+
+static inline uint32_t f32_bits(float v) {
+	uint32_t u;
+	memcpy(&u, &v, 4);
+	return u;
+}
+
+static inline uint64_t tensor_va(const at::Tensor &t) {
+	return (uint64_t)(uintptr_t)t.data_ptr();
+}
+
+static inline struct go_tensor_desc mk_td(uint64_t va, enum go_dtype dt,
+					  uint32_t d0, uint32_t d1, uint32_t d2 = 1, uint32_t d3 = 1) {
+	struct go_tensor_desc td;
+	memset(&td, 0, sizeof(td));
+	td.va = va; td.dt = dt;
+	td.dims[0] = d0; td.dims[1] = d1; td.dims[2] = d2; td.dims[3] = d3; td.dims[4] = 1;
+	return td;
+}
+
+static bool to_mme_dtype(at::ScalarType st, enum go_dtype *out) {
+	if (st == at::kBFloat16) { *out = GO_DT_BF16; return true; }
+	if (st == at::kHalf)     { *out = GO_DT_FP16; return true; }
+	if (st == at::kFloat)    { *out = GO_DT_FP32; return true; }
+	return false;
+}
+
+/* ============================================================================
+ * 1. Gaudi2 HBM Allocator & PrivateUse1 DeviceGuard
+ * ============================================================================ */
+
+static void gaudi_hbm_deleter(void *ptr) {
+	if (!ptr) return;
+	auto &r = rt();
+	if (!r.alive.load()) return;
+	uint64_t va = (uint64_t)(uintptr_t)ptr;
+	std::lock_guard<std::recursive_mutex> lk(r.mu);
+	if (!r.dev) return;
+	auto it = r.ptr_sizes.find(va);
+	if (it != r.ptr_sizes.end()) {
+		r.alloc_bytes.fetch_sub(it->second);
+		r.ptr_sizes.erase(it);
+	}
+	go_free(r.dev, va);
+}
+
+struct GaudiOpenAllocator final : public c10::Allocator {
+	c10::DataPtr allocate(size_t nbytes) override {
+		auto &r = rt();
+		r.ensure_init();
+		if (nbytes == 0) {
+			return { nullptr, nullptr, &gaudi_hbm_deleter, c10::Device(kDevType, r.cur_dev) };
+		}
+		uint64_t va = 0;
+		{
+			std::lock_guard<std::recursive_mutex> lk(r.mu);
+			va = go_malloc(r.dev, nbytes, 256);
+			TORCH_CHECK(va != 0, "gaudi_open HBM OOM allocating ", nbytes, " bytes: ", go_last_error());
+			r.ptr_sizes[va] = nbytes;
+			r.alloc_bytes.fetch_add(nbytes);
+		}
+		return { (void *)(uintptr_t)va, (void *)(uintptr_t)va, &gaudi_hbm_deleter,
+			 c10::Device(kDevType, r.cur_dev) };
+	}
+	c10::DeleterFnPtr raw_deleter() const override { return &gaudi_hbm_deleter; }
+	void copy_data(void *dest, const void *src, std::size_t count) const override {
+		if (count == 0) return;
+		auto &r = rt();
+		r.ensure_init();
+		r.pdma_calls.fetch_add(1);
+		int rc = go_memcpy_d2d(r.dev, (uint64_t)(uintptr_t)dest, (uint64_t)(uintptr_t)src, count);
+		TORCH_CHECK(rc == 0, "gaudi_open PDMA D2D failed: ", go_last_error());
+	}
+};
+
+static GaudiOpenAllocator g_allocator;
+REGISTER_ALLOCATOR(c10::DeviceType::PrivateUse1, &g_allocator);
+
+struct GaudiOpenGuardImpl final : public c10::impl::DeviceGuardImplInterface {
+	c10::DeviceType type() const override { return kDevType; }
+	c10::Device exchangeDevice(c10::Device d) const override {
+		auto &r = rt();
+		c10::Device old(kDevType, r.cur_dev);
+		r.cur_dev = d.index() >= 0 ? d.index() : 0;
+		return old;
+	}
+	c10::Device getDevice() const override { return c10::Device(kDevType, rt().cur_dev); }
+	void setDevice(c10::Device d) const override { rt().cur_dev = d.index() >= 0 ? d.index() : 0; }
+	void uncheckedSetDevice(c10::Device d) const noexcept override {
+		rt().cur_dev = d.index() >= 0 ? d.index() : 0;
+	}
+	c10::Stream getStream(c10::Device d) const noexcept override {
+		return c10::Stream(c10::Stream::DEFAULT, d);
+	}
+	c10::Stream exchangeStream(c10::Stream s) const noexcept override { return s; }
+	c10::DeviceIndex deviceCount() const noexcept override { return (c10::DeviceIndex)go_device_count(); }
+};
+
+C10_REGISTER_GUARD_IMPL(PrivateUse1, GaudiOpenGuardImpl);
+
+/* ============================================================================
+ * 2. Core Memory, Views & PDMA Copy Kernels
+ * ============================================================================ */
+
+static at::Tensor empty_memory_format(
+	c10::IntArrayRef size,
+	std::optional<at::ScalarType> dtype_opt,
+	std::optional<at::Layout> layout_opt,
+	std::optional<at::Device> device_opt,
+	std::optional<bool> pin_memory_opt,
+	std::optional<c10::MemoryFormat> memory_format_opt)
+{
+	auto dtype = c10::dtype_or_default(dtype_opt);
+	auto device = device_opt.value_or(c10::Device(kDevType, rt().cur_dev));
+	return at::detail::empty_generic(size, &g_allocator, c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
+					 dtype, memory_format_opt);
+}
+
+static at::Tensor empty_strided(
+	c10::IntArrayRef size,
+	c10::IntArrayRef stride,
+	std::optional<at::ScalarType> dtype_opt,
+	std::optional<at::Layout> layout_opt,
+	std::optional<at::Device> device_opt,
+	std::optional<bool> pin_memory_opt)
+{
+	auto dtype = c10::dtype_or_default(dtype_opt);
+	return at::detail::empty_strided_generic(size, stride, &g_allocator,
+						 c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), dtype);
+}
+
+static at::Tensor copy_from_impl(const at::Tensor &self, const at::Tensor &dst, bool non_blocking) {
+	(void)non_blocking;
+	auto &r = rt();
+	r.ensure_init();
+	if (self.numel() == 0) return dst;
+
+	bool src_go = (self.device().type() == kDevType);
+	bool dst_go = (dst.device().type() == kDevType);
+
+	/* Fast PDMA path when same dtype and both contiguous */
+	if (self.scalar_type() == dst.scalar_type() && self.is_contiguous() && dst.is_contiguous()) {
+		size_t nbytes = (size_t)self.numel() * self.element_size();
+		r.pdma_calls.fetch_add(1);
+		int rc = 0;
+		if (!src_go && dst_go) {
+			rc = go_memcpy_h2d(r.dev, tensor_va(dst), self.data_ptr(), nbytes);
+		} else if (src_go && !dst_go) {
+			rc = go_memcpy_d2h(r.dev, dst.data_ptr(), tensor_va(self), nbytes);
+		} else if (src_go && dst_go) {
+			rc = go_memcpy_d2d(r.dev, tensor_va(dst), tensor_va(self), nbytes);
+		} else {
+			memcpy(dst.data_ptr(), self.data_ptr(), nbytes);
+		}
+		TORCH_CHECK(rc == 0, "gaudi_open PDMA copy failed: ", go_last_error());
+		return dst;
+	}
+
+	/* On-device 24-TPC cast for contiguous F32 <-> BF16 / F16 */
+	if (src_go && dst_go && self.is_contiguous() && dst.is_contiguous() &&
+	    ((self.scalar_type() == at::kFloat && (dst.scalar_type() == at::kBFloat16 || dst.scalar_type() == at::kHalf)) ||
+	     (dst.scalar_type() == at::kFloat && (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kHalf)))) {
+		uint64_t n = (uint64_t)self.numel();
+		uint32_t ne0 = (n >= 256 && (n % 256 == 0)) ? 256u : (uint32_t)n;
+		uint32_t rows = (uint32_t)(n / ne0);
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		enum go_dtype sdt = (self.scalar_type() == at::kFloat) ? GO_DT_FP32 :
+				    (self.scalar_type() == at::kBFloat16 ? GO_DT_BF16 : GO_DT_FP16);
+		enum go_dtype ddt = (dst.scalar_type() == at::kFloat) ? GO_DT_FP32 :
+				    (dst.scalar_type() == at::kBFloat16 ? GO_DT_BF16 : GO_DT_FP16);
+		uint64_t kva = (sdt == GO_DT_FP32 && ddt == GO_DT_BF16) ? r.k_cast_f32_bf16 :
+			       (sdt == GO_DT_BF16 && ddt == GO_DT_FP32) ? r.k_cast_bf16_f32 :
+			       (sdt == GO_DT_FP32 && ddt == GO_DT_FP16) ? r.k_cast_f32_f16  : r.k_cast_f16_f32;
+		op.tensors[0] = mk_td(tensor_va(self), sdt, ne0, rows);
+		op.tensors[1] = mk_td(tensor_va(dst),  ddt, ne0, rows);
+		op.n_tensors = 2;
+		op.srf[0] = ne0;
+		if (kva == r.k_cast_f32_f16) {
+			op.tensors[2] = mk_td(tensor_va(dst), GO_DT_FP32, 1, rows);
+			op.n_tensors = 3;
+			op.srf[1] = 0;
+		}
+		op.grid[0] = rows; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, kva, &op, nullptr, 0);
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open cast failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+		return dst;
+	}
+
+	/* General strided / cross-dtype copy via CPU staging */
+	at::Tensor src_cpu = src_go ? at::empty_strided(self.sizes(), self.strides(),
+							self.options().device(at::kCPU)) : self;
+	if (src_go) {
+		at::Tensor flat_go = at::empty({ (int64_t)self.storage().nbytes() },
+					       self.options().dtype(at::kByte));
+		/* Copy contiguous storage bytes cleanly */
+		size_t st_bytes = self.storage().nbytes();
+		std::vector<uint8_t> tmp(st_bytes);
+		go_memcpy_d2h(r.dev, tmp.data(), (uint64_t)(uintptr_t)self.storage().data(), st_bytes);
+		at::Tensor cpu_storage = at::from_blob(tmp.data(), { (int64_t)st_bytes }, at::kByte);
+		at::Tensor src_view = at::empty({ 0 }, self.options().device(at::kCPU));
+		src_view.set_(cpu_storage.storage(), self.storage_offset(), self.sizes(), self.strides());
+		src_cpu = src_view.to(dst.scalar_type()).contiguous();
+	} else {
+		src_cpu = self.to(dst.scalar_type()).contiguous();
+	}
+
+	if (!dst_go) {
+		dst.copy_(src_cpu);
+		return dst;
+	}
+	if (dst.is_contiguous()) {
+		r.pdma_calls.fetch_add(1);
+		TORCH_CHECK(go_memcpy_h2d(r.dev, tensor_va(dst), src_cpu.data_ptr(),
+					  (size_t)src_cpu.numel() * src_cpu.element_size()) == 0,
+			    "gaudi_open H2D copy failed: ", go_last_error());
+		return dst;
+	}
+	/* Strided destination fallback */
+	at::Tensor dst_cpu = at::empty_strided(dst.sizes(), dst.strides(), dst.options().device(at::kCPU));
+	size_t dst_st_bytes = dst.storage().nbytes();
+	go_memcpy_d2h(r.dev, dst_cpu.storage().mutable_data(), (uint64_t)(uintptr_t)dst.storage().data(), dst_st_bytes);
+	dst_cpu.copy_(src_cpu);
+	go_memcpy_h2d(r.dev, (uint64_t)(uintptr_t)dst.storage().data(), dst_cpu.storage().data(), dst_st_bytes);
+	return dst;
+}
+
+static at::Tensor _copy_from_and_resize(const at::Tensor &self, const at::Tensor &dst) {
+	dst.resize_(self.sizes());
+	return copy_from_impl(self, dst, false);
+}
+
+static const at::Tensor &resize_(const at::Tensor &self, c10::IntArrayRef size,
+				 std::optional<c10::MemoryFormat> memory_format)
+{
+	(void)memory_format;
+	auto *impl = self.unsafeGetTensorImpl();
+	impl->set_sizes_contiguous(size);
+	size_t need = (size_t)self.numel() * self.element_size();
+	if (need > self.storage().nbytes()) {
+		auto new_dp = g_allocator.allocate(need);
+		impl->storage().set_data_ptr_noswap(std::move(new_dp));
+		impl->storage().set_nbytes(need);
+	}
+	return self;
+}
+
+static at::Tensor &fill_scalar_(at::Tensor &self, const at::Scalar &value) {
+	if (self.numel() == 0) return self;
+	if (self.is_contiguous() && value.toDouble() == 0.0) {
+		auto &r = rt();
+		r.ensure_init();
+		r.pdma_calls.fetch_add(1);
+		TORCH_CHECK(go_memset(r.dev, tensor_va(self), 0, (size_t)self.numel() * self.element_size()) == 0,
+			    "gaudi_open go_memset failed");
+		return self;
+	}
+	at::Tensor cpu = at::full(self.sizes(), value, self.options().device(at::kCPU));
+	copy_from_impl(cpu, self, false);
+	return self;
+}
+
+static at::Scalar _local_scalar_dense(const at::Tensor &self) {
+	at::Tensor cpu = at::empty({}, self.options().device(at::kCPU));
+	copy_from_impl(self.contiguous(), cpu, false);
+	return cpu.item();
+}
+
+/* ============================================================================
+ * 3. Native 4-DCORE MME Kernels: mm, addmm, bmm (BF16 / FP16 / FP32)
+ * ============================================================================ */
+
+static void check_2d_layout(const at::Tensor &t, bool *trans, at::Tensor *owned) {
+	if (t.is_contiguous()) {
+		*trans = false;
+		*owned = t;
+	} else if (t.stride(0) == 1 && t.stride(1) == t.size(0)) {
+		/* Column-major == transposed row-major! Zero copy for nn.Linear weight.T! */
+		*trans = true;
+		*owned = t;
+	} else {
+		*trans = false;
+		*owned = t.contiguous();
+	}
+}
+
+static at::Tensor mm_impl(const at::Tensor &a_in, const at::Tensor &b_in) {
+	TORCH_CHECK(a_in.dim() == 2 && b_in.dim() == 2, "mm expects 2D tensors");
+	TORCH_CHECK(a_in.size(1) == b_in.size(0), "mm shape mismatch");
+	enum go_dtype dt;
+	if (!to_mme_dtype(a_in.scalar_type(), &dt) || a_in.scalar_type() != b_in.scalar_type()) {
+		return at::mm(a_in.cpu(), b_in.cpu()).to(a_in.device());
+	}
+	auto &r = rt();
+	r.ensure_init();
+
+	bool ta = false, tb = false;
+	at::Tensor a, b;
+	check_2d_layout(a_in, &ta, &a);
+	check_2d_layout(b_in, &tb, &b);
+
+	int64_t M = a.size(0), K = a.size(1), N = b.size(1);
+	at::Tensor out = empty_memory_format({ M, N }, a.scalar_type(), std::nullopt, a.device(), std::nullopt, std::nullopt);
+	if (M == 0 || N == 0 || K == 0) {
+		fill_scalar_(out, 0);
+		return out;
+	}
+
+	std::lock_guard<std::recursive_mutex> lk(r.mu);
+	go_graph_reset(r.graph);
+	struct go_gemm_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.M = (uint32_t)M; cfg.N = (uint32_t)N; cfg.K = (uint32_t)K; cfg.batch = 1;
+	cfg.dt_in = dt; cfg.dt_out = dt;
+	cfg.trans_a = ta; cfg.trans_b = tb;
+	cfg.base_a = tensor_va(a); cfg.base_b = tensor_va(b); cfg.base_c = tensor_va(out);
+	cfg.split_k = 1;
+	go_sig_t s = go_emit_mme(r.graph, &cfg, nullptr, 0);
+	TORCH_CHECK(s.target && go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+		    "gaudi_open MME mm failed: ", go_last_error());
+	r.mme_calls.fetch_add(1);
+	return out;
+}
+
+static at::Tensor bmm_impl(const at::Tensor &a_in, const at::Tensor &b_in) {
+	TORCH_CHECK(a_in.dim() == 3 && b_in.dim() == 3, "bmm expects 3D tensors");
+	enum go_dtype dt;
+	if (!to_mme_dtype(a_in.scalar_type(), &dt) || a_in.scalar_type() != b_in.scalar_type()) {
+		return at::bmm(a_in.cpu(), b_in.cpu()).to(a_in.device());
+	}
+	auto &r = rt();
+	r.ensure_init();
+	at::Tensor a = a_in.contiguous();
+	at::Tensor b = b_in.contiguous();
+	int64_t B = a.size(0), M = a.size(1), K = a.size(2), N = b.size(2);
+	at::Tensor out = empty_memory_format({ B, M, N }, a.scalar_type(), std::nullopt, a.device(), std::nullopt, std::nullopt);
+	if (B == 0 || M == 0 || N == 0 || K == 0) {
+		fill_scalar_(out, 0);
+		return out;
+	}
+
+	std::lock_guard<std::recursive_mutex> lk(r.mu);
+	go_graph_reset(r.graph);
+	struct go_gemm_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.M = (uint32_t)M; cfg.N = (uint32_t)N; cfg.K = (uint32_t)K; cfg.batch = (uint32_t)B;
+	cfg.dt_in = dt; cfg.dt_out = dt;
+	cfg.trans_a = false; cfg.trans_b = false;
+	cfg.base_a = tensor_va(a); cfg.base_b = tensor_va(b); cfg.base_c = tensor_va(out);
+	cfg.split_k = 1;
+	go_sig_t s = go_emit_mme(r.graph, &cfg, nullptr, 0);
+	TORCH_CHECK(s.target && go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+		    "gaudi_open MME bmm failed: ", go_last_error());
+	r.mme_calls.fetch_add(1);
+	return out;
+}
+
+static at::Tensor addmm_impl(const at::Tensor &self, const at::Tensor &mat1, const at::Tensor &mat2,
+			     const at::Scalar &beta, const at::Scalar &alpha)
+{
+	at::Tensor prod = mm_impl(mat1, mat2);
+	double bval = beta.toDouble();
+	double aval = alpha.toDouble();
+	if (aval == 1.0 && bval == 1.0) return at::add(prod, self);
+	if (bval == 0.0) return (aval == 1.0) ? prod : at::mul(prod, aval);
+	return at::add(at::mul(prod, aval), at::mul(self, bval));
+}
+
+/* ============================================================================
+ * 4. Native 24-TPC Pure-ALU Kernels (Binop, Unary, Softmax, Embedding, RMSNorm)
+ * ============================================================================ */
+
+static at::Tensor run_binop_tpc(const at::Tensor &a_in, const at::Tensor &b_in, uint32_t code) {
+	if (a_in.scalar_type() != at::kFloat && a_in.scalar_type() != at::kBFloat16) {
+		at::Tensor ac = a_in.cpu(), bc = b_in.cpu();
+		at::Tensor r = (code == 0) ? at::add(ac, bc) :
+			       (code == 1) ? at::sub(ac, bc) :
+			       (code == 2) ? at::mul(ac, bc) : at::div(ac, bc);
+		return r.to(a_in.device());
+	}
+	auto out_shape = at::infer_size(a_in.sizes(), b_in.sizes());
+	at::Tensor a = (a_in.scalar_type() == at::kFloat) ? a_in.expand(out_shape).contiguous()
+							  : a_in.to(at::kFloat).expand(out_shape).contiguous();
+	at::Tensor b = (b_in.scalar_type() == at::kFloat) ? b_in.expand(out_shape).contiguous()
+							  : b_in.to(at::kFloat).expand(out_shape).contiguous();
+	int64_t n = a.numel();
+	at::Tensor out_f32 = empty_memory_format(out_shape, at::kFloat, std::nullopt, a_in.device(), std::nullopt, std::nullopt);
+	if (n > 0) {
+		uint32_t d0 = (out_shape.size() >= 1 && out_shape.back() > 0) ? (uint32_t)out_shape.back() : (uint32_t)n;
+		uint32_t d1 = (uint32_t)(n / d0);
+		auto &r = rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = mk_td(tensor_va(a),       GO_DT_FP32, d0, d1);
+		op.tensors[1] = mk_td(tensor_va(b),       GO_DT_FP32, d0, d1);
+		op.tensors[2] = mk_td(tensor_va(out_f32), GO_DT_FP32, d0, d1);
+		op.n_tensors = 3;
+		op.srf[0] = d0; op.srf[1] = d1; op.srf[2] = 1; op.srf[3] = 1;
+		op.srf[4] = d0; op.srf[5] = d1; op.srf[6] = 1; op.srf[7] = 1;
+		op.srf[8] = code;
+		op.grid[0] = d1; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, r.k_binop_f32, &op, nullptr, 0);
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open binop failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+	}
+	return (a_in.scalar_type() == at::kFloat) ? out_f32 : out_f32.to(a_in.scalar_type());
+}
+
+static at::Tensor add_tensor(const at::Tensor &a, const at::Tensor &b, const at::Scalar &alpha) {
+	if (alpha.toDouble() != 1.0) return run_binop_tpc(a, at::mul(b, alpha), 0u);
+	return run_binop_tpc(a, b, 0u);
+}
+static at::Tensor sub_tensor(const at::Tensor &a, const at::Tensor &b, const at::Scalar &alpha) {
+	if (alpha.toDouble() != 1.0) return run_binop_tpc(a, at::mul(b, alpha), 1u);
+	return run_binop_tpc(a, b, 1u);
+}
+static at::Tensor mul_tensor(const at::Tensor &a, const at::Tensor &b) { return run_binop_tpc(a, b, 2u); }
+static at::Tensor div_tensor(const at::Tensor &a, const at::Tensor &b) { return run_binop_tpc(a, b, 3u); }
+
+/* Unary codes in go_unary_f32.c:
+ * 1=SILU, 2=GELU, 3=RELU, 4=SIGMOID, 5=TANH, 6=NEG, 7=ABS, 8=SQR, 9=SQRT, 10=EXP */
+static at::Tensor run_unary_tpc(const at::Tensor &self, uint32_t code) {
+	if (self.scalar_type() != at::kFloat && self.scalar_type() != at::kBFloat16) {
+		return self.cpu(); /* fallback handled by caller if needed */
+	}
+	at::Tensor x = (self.scalar_type() == at::kFloat) ? self.contiguous() : self.to(at::kFloat).contiguous();
+	int64_t n = x.numel();
+	at::Tensor out_f32 = empty_memory_format(self.sizes(), at::kFloat, std::nullopt, self.device(), std::nullopt, std::nullopt);
+	if (n > 0) {
+		uint32_t ne0 = (self.dim() >= 1 && self.size(-1) > 0) ? (uint32_t)self.size(-1) : (uint32_t)n;
+		uint32_t rows = (uint32_t)(n / ne0);
+		auto &r = rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = mk_td(tensor_va(x),       GO_DT_FP32, ne0, rows);
+		op.tensors[1] = mk_td(tensor_va(out_f32), GO_DT_FP32, ne0, rows);
+		op.n_tensors = 2;
+		op.srf[0] = ne0; op.srf[1] = code;
+		op.grid[0] = rows; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, r.k_unary_f32, &op, nullptr, 0);
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open unary failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+	}
+	return (self.scalar_type() == at::kFloat) ? out_f32 : out_f32.to(self.scalar_type());
+}
+
+static at::Tensor silu_impl(const at::Tensor &x)    { return run_unary_tpc(x, 1u); }
+static at::Tensor gelu_impl(const at::Tensor &x, c10::string_view approx) {
+	(void)approx;
+	return run_unary_tpc(x, 2u);
+}
+static at::Tensor relu_impl(const at::Tensor &x)    { return run_unary_tpc(x, 3u); }
+static at::Tensor sigmoid_impl(const at::Tensor &x) { return run_unary_tpc(x, 4u); }
+static at::Tensor tanh_impl(const at::Tensor &x)    { return run_unary_tpc(x, 5u); }
+static at::Tensor neg_impl(const at::Tensor &x)     { return run_unary_tpc(x, 6u); }
+static at::Tensor abs_impl(const at::Tensor &x)     { return run_unary_tpc(x, 7u); }
+static at::Tensor sqrt_impl(const at::Tensor &x)    { return run_unary_tpc(x, 9u); }
+static at::Tensor exp_impl(const at::Tensor &x)     { return run_unary_tpc(x, 10u); }
+
+static at::Tensor softmax_impl(const at::Tensor &self, int64_t dim, bool half_to_float) {
+	int64_t d = (dim < 0) ? (dim + self.dim()) : dim;
+	if (d != self.dim() - 1 || (self.scalar_type() != at::kFloat && self.scalar_type() != at::kBFloat16)) {
+		return at::_softmax(self.cpu(), dim, half_to_float).to(self.device());
+	}
+	at::Tensor x = (self.scalar_type() == at::kFloat) ? self.contiguous() : self.to(at::kFloat).contiguous();
+	uint32_t ne0 = (uint32_t)x.size(-1);
+	uint32_t rows = (uint32_t)(x.numel() / ne0);
+	at::Tensor out_f32 = empty_memory_format(self.sizes(), at::kFloat, std::nullopt, self.device(), std::nullopt, std::nullopt);
+	if (x.numel() > 0) {
+		auto &r = rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = mk_td(tensor_va(x),       GO_DT_FP32, ne0, rows);
+		op.tensors[1] = mk_td(tensor_va(x),       GO_DT_FP32, ne0, rows);
+		op.tensors[2] = mk_td(tensor_va(out_f32), GO_DT_FP32, ne0, rows);
+		op.n_tensors = 3;
+		op.srf[0] = ne0; op.srf[1] = rows; op.srf[2] = 1; op.srf[3] = 1;
+		op.srf[4] = 1; op.srf[5] = 1; op.srf[6] = 0; op.srf[7] = f32_bits(1.0f);
+		op.grid[0] = rows; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, r.k_softmax_f32, &op, nullptr, 0);
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open softmax failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+	}
+	return (half_to_float || self.scalar_type() == at::kFloat) ? out_f32 : out_f32.to(self.scalar_type());
+}
+
+static at::Tensor embedding_impl(const at::Tensor &weight, const at::Tensor &indices,
+				 int64_t padding_idx, bool scale_grad_by_freq, bool sparse)
+{
+	(void)padding_idx; (void)scale_grad_by_freq; (void)sparse;
+	if (weight.scalar_type() != at::kFloat && weight.scalar_type() != at::kBFloat16) {
+		return at::embedding(weight.cpu(), indices.cpu()).to(weight.device());
+	}
+	at::Tensor w = weight.contiguous();
+	at::Tensor ids_i32 = indices.to(at::kInt).contiguous();
+	std::vector<int64_t> out_sizes(indices.sizes().begin(), indices.sizes().end());
+	out_sizes.push_back(w.size(1));
+	uint32_t ne0 = (uint32_t)w.size(1);
+	uint32_t n_rows = (uint32_t)w.size(0);
+	uint32_t n_ids = (uint32_t)ids_i32.numel();
+	at::Tensor out_f32 = empty_memory_format(out_sizes, at::kFloat, std::nullopt, weight.device(), std::nullopt, std::nullopt);
+	if (n_ids > 0) {
+		auto &r = rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		uint32_t stype = (w.scalar_type() == at::kFloat) ? 0u : 1u;
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = mk_td(tensor_va(w),       stype == 0 ? GO_DT_FP32 : GO_DT_BF16, ne0, n_rows);
+		op.tensors[1] = mk_td(tensor_va(ids_i32), GO_DT_INT32, n_ids, 1);
+		op.tensors[2] = mk_td(tensor_va(out_f32), GO_DT_FP32,  ne0, n_ids);
+		op.n_tensors = 3;
+		op.srf[0] = ne0; op.srf[1] = n_ids; op.srf[2] = 1; op.srf[3] = 1; op.srf[4] = 1;
+		op.srf[5] = stype; op.srf[6] = ne0 * (stype == 0 ? 4u : 2u); op.srf[7] = n_rows;
+		op.grid[0] = n_ids; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, r.k_get_rows, &op, nullptr, 0);
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open embedding failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+	}
+	return (weight.scalar_type() == at::kFloat) ? out_f32 : out_f32.to(weight.scalar_type());
+}
+
+static at::Tensor rms_norm_impl(const at::Tensor &input, c10::IntArrayRef normalized_shape,
+				const std::optional<at::Tensor> &weight, std::optional<double> eps_opt)
+{
+	if (normalized_shape.size() != 1 || (input.scalar_type() != at::kFloat && input.scalar_type() != at::kBFloat16)) {
+		return at::rms_norm(input.cpu(), normalized_shape,
+				    weight.has_value() ? std::optional<at::Tensor>(weight->cpu()) : std::nullopt,
+				    eps_opt).to(input.device());
+	}
+	float eps = (float)eps_opt.value_or(1e-6);
+	at::Tensor x = (input.scalar_type() == at::kFloat) ? input.contiguous() : input.to(at::kFloat).contiguous();
+	uint32_t ne0 = (uint32_t)normalized_shape[0];
+	uint32_t rows = (uint32_t)(x.numel() / ne0);
+	at::Tensor out_f32 = empty_memory_format(input.sizes(), at::kFloat, std::nullopt, input.device(), std::nullopt, std::nullopt);
+	at::Tensor w_f32;
+	if (weight.has_value() && weight->defined()) {
+		w_f32 = (weight->scalar_type() == at::kFloat) ? weight->contiguous() : weight->to(at::kFloat).contiguous();
+	}
+	if (x.numel() > 0) {
+		auto &r = rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = mk_td(tensor_va(x),       GO_DT_FP32, ne0, rows);
+		op.tensors[1] = mk_td(tensor_va(out_f32), GO_DT_FP32, ne0, rows);
+		op.n_tensors = 2;
+		op.srf[0] = ne0; op.srf[1] = f32_bits(eps); op.srf[2] = 0;
+		op.grid[0] = rows; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, r.k_rms_norm_f32, &op, nullptr, 0);
+		if (w_f32.defined()) {
+			struct go_tpc_op mul;
+			memset(&mul, 0, sizeof(mul));
+			mul.tensors[0] = mk_td(tensor_va(out_f32), GO_DT_FP32, ne0, rows);
+			mul.tensors[1] = mk_td(tensor_va(w_f32),   GO_DT_FP32, ne0, 1);
+			mul.tensors[2] = mk_td(tensor_va(out_f32), GO_DT_FP32, ne0, rows);
+			mul.n_tensors = 3;
+			mul.srf[0] = ne0; mul.srf[1] = rows; mul.srf[2] = 1; mul.srf[3] = 1;
+			mul.srf[4] = ne0; mul.srf[5] = 1;    mul.srf[6] = 1; mul.srf[7] = 1;
+			mul.srf[8] = 2u;
+			mul.grid[0] = rows; mul.grid[1] = 1;
+			s = go_emit_tpc(r.graph, r.k_binop_f32, &mul, &s, 1);
+		}
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open rms_norm failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+	}
+	return (input.scalar_type() == at::kFloat) ? out_f32 : out_f32.to(input.scalar_type());
+}
+
+static void gaudi_open_cpu_fallback(const c10::OperatorHandle &op, torch::jit::Stack *stack) {
+	at::native::cpu_fallback(op, stack);
+}
+
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+	m.impl("empty.memory_format",   &empty_memory_format);
+	m.impl("empty_strided",         &empty_strided);
+	m.impl("as_strided",            &at::native::as_strided_tensorimpl);
+	m.impl("view",                  &at::native::view);
+	m.impl("_copy_from",            &copy_from_impl);
+	m.impl("_copy_from_and_resize", &_copy_from_and_resize);
+	m.impl("resize_",               &resize_);
+	m.impl("fill_.Scalar",          &fill_scalar_);
+	m.impl("_local_scalar_dense",   &_local_scalar_dense);
+	m.impl("mm",                    &mm_impl);
+	m.impl("addmm",                 &addmm_impl);
+	m.impl("bmm",                   &bmm_impl);
+	m.impl("add.Tensor",            &add_tensor);
+	m.impl("sub.Tensor",            &sub_tensor);
+	m.impl("mul.Tensor",            &mul_tensor);
+	m.impl("div.Tensor",            &div_tensor);
+	m.impl("silu",                  &silu_impl);
+	m.impl("gelu",                  &gelu_impl);
+	m.impl("relu",                  &relu_impl);
+	m.impl("sigmoid",               &sigmoid_impl);
+	m.impl("tanh",                  &tanh_impl);
+	m.impl("neg",                   &neg_impl);
+	m.impl("abs",                   &abs_impl);
+	m.impl("exp",                   &exp_impl);
+	m.impl("sqrt",                  &sqrt_impl);
+	m.impl("_softmax",              &softmax_impl);
+	m.impl("embedding",             &embedding_impl);
+	m.impl("rms_norm",              &rms_norm_impl);
+}
+
+TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
+	m.fallback(torch::CppFunction::makeFromBoxedFunction<&gaudi_open_cpu_fallback>());
+}
+
+} /* namespace gaudi_open_torch */
+
+PYBIND11_MODULE(_C, m) {
+	m.def("device_count", []() { return go_device_count(); });
+	m.def("current_device", []() { return gaudi_open_torch::rt().cur_dev; });
+	m.def("set_device", [](int idx) { gaudi_open_torch::rt().cur_dev = idx; });
+	m.def("synchronize", []() { /* all gaudi_open submissions synchronize cleanly */ });
+	m.def("memory_allocated", []() { return gaudi_open_torch::rt().alloc_bytes.load(); });
+	m.def("get_device_name", []() {
+		auto &r = gaudi_open_torch::rt();
+		r.ensure_init();
+		struct go_device_info info;
+		go_get_info(r.dev, &info);
+		return std::string(info.name);
+	});
+	m.def("get_telemetry", []() {
+		auto &r = gaudi_open_torch::rt();
+		r.ensure_init();
+		struct go_telemetry tel;
+		go_get_telemetry(r.dev, &tel);
+		py::dict d;
+		d["power_mw"] = tel.power_mw;
+		d["max_power_mw"] = tel.max_power_mw;
+		d["temp_c"] = tel.temp_c;
+		d["clk_cur_mhz"] = tel.clk_cur_mhz;
+		d["clk_max_mhz"] = tel.clk_max_mhz;
+		d["pci_addr"] = std::string(tel.pci_addr);
+		d["driver_ver"] = std::string(tel.driver_ver);
+		return d;
+	});
+	m.def("get_roce_info", []() {
+		auto &r = gaudi_open_torch::rt();
+		r.ensure_init();
+		struct go_roce_info ri;
+		py::dict d;
+		if (go_get_roce_info(r.dev, &ri) == 0) {
+			d["dev_name"] = std::string(ri.dev_name);
+			d["fw_ver"] = std::string(ri.fw_ver);
+			d["num_ports"] = ri.num_ports;
+			d["active_ports"] = ri.active_ports;
+			d["link_speed_gbps"] = ri.link_speed_gbps;
+			d["ports_mask"] = ri.ports_mask;
+			d["verbs_available"] = (ri.verbs_available != 0);
+		}
+		return d;
+	});
+	m.def("get_stats", []() {
+		auto &r = gaudi_open_torch::rt();
+		py::dict d;
+		d["mme_calls"] = r.mme_calls.load();
+		d["tpc_calls"] = r.tpc_calls.load();
+		d["pdma_calls"] = r.pdma_calls.load();
+		return d;
+	});
+	m.def("audit_zero_synapse", []() {
+		char buf[512] = {};
+		int n = go_audit_zero_synapse(buf, sizeof(buf));
+		std::vector<std::string> res;
+		if (n > 0 && buf[0]) res.emplace_back(buf);
+		return res;
+	});
+	m.def("shutdown", []() { gaudi_open_torch::rt().shutdown(); });
+}

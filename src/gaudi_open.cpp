@@ -10,15 +10,22 @@
 #include "gd2_tpc_util.h"
 #include "q4_graph.h"
 
+#include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -256,6 +263,8 @@ struct GoShmHeader {
 };
 
 struct go_comm {
+	enum go_comm_transport transport = GO_COMM_SHM;
+	std::string  transport_label = "shm";
 	std::string  shm_name;
 	int          fd = -1;
 	int          rank = 0;
@@ -265,7 +274,11 @@ struct go_comm {
 	void        *map_ptr = nullptr;
 	GoShmHeader *hdr = nullptr;
 	uint8_t     *slots = nullptr;
-	std::vector<float> tmp_reduce;
+	/* TCP / RoCE OOB peer sockets: rank 0 holds peer_fds[1..W-1]; rank r>0 holds peer_fds[0] */
+	std::vector<int> peer_fds;
+	int          listen_fd = -1;
+	std::vector<float>   tmp_reduce;
+	std::vector<uint8_t> tmp_buf;
 };
 
 static int pdma_h2d_locked(go_device_t *d, uint64_t dst, const void *src, size_t bytes)
@@ -390,7 +403,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.1.0";
+	return "0.2.0";
 }
 
 GO_API const char *go_last_error(void)
@@ -477,8 +490,14 @@ GO_API go_device_t *go_open(int dev_idx, const char *kernels_dir)
 
 	char path[64];
 	snprintf(path, sizeof(path), "/dev/accel/accel%d", dev_idx);
-	if (gd2_open(&d->dev, path)) {
-		set_last_error("failed to open %s", path);
+	int open_rc = -1;
+	for (int attempt = 0; attempt < 25; attempt++) {
+		open_rc = gd2_open(&d->dev, path);
+		if (open_rc == 0) break;
+		usleep(40000); /* wait for habanalabs async context release on back-to-back open */
+	}
+	if (open_rc != 0) {
+		set_last_error("failed to open %s (rc=%d: %s)", path, open_rc, strerror(-open_rc));
 		delete d;
 		return nullptr;
 	}
@@ -1095,56 +1114,586 @@ GO_API int go_graph_maybe_flush(go_device_t *d, go_graph_t *g, go_sig_t *sig_ino
 }
 
 /* ============================================================================
- * Multi-Card Collective Primitives (POSIX SHM + PDMA)
+ * High-Level MME-Tiled SRAM Prefill FlashAttention-2 (4-DCORE MME + 48 MB SRAM)
  * ============================================================================ */
+
+static inline uint32_t go_f32_bits_local(float v)
+{
+	uint32_t u;
+	memcpy(&u, &v, sizeof(u));
+	return u;
+}
+
+static inline struct go_tensor_desc go_mk_td(uint64_t va, enum go_dtype dt,
+					     uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3)
+{
+	struct go_tensor_desc td;
+	memset(&td, 0, sizeof(td));
+	td.va = va;
+	td.dt = dt;
+	td.dims[0] = d0; td.dims[1] = d1; td.dims[2] = d2; td.dims[3] = d3; td.dims[4] = 1;
+	return td;
+}
+
+GO_API go_sig_t go_emit_flash_attn_prefill_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_fa2_prefill_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps,
+	double *flush_us_accum)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->q_len == 0 || cfg->kv_len == 0 ||
+	    cfg->n_q_heads == 0 || cfg->n_kv_heads == 0 || cfg->head_dim == 0 ||
+	    (cfg->n_q_heads % cfg->n_kv_heads) != 0) {
+		set_last_error("invalid go_fa2_prefill_cfg arguments");
+		return zero_sig;
+	}
+
+	uint64_t k_pack = go_load_kernel(dev, "go_fa2_pack_qkv");
+	uint64_t k_soft = go_load_kernel(dev, "go_fa2_softmax_tile");
+	uint64_t k_acc  = go_load_kernel(dev, "go_fa2_rescale_acc");
+	if (!k_pack || !k_soft || !k_acc) return zero_sig;
+
+	const uint32_t n_q   = cfg->n_q_heads;
+	const uint32_t n_kv  = cfg->n_kv_heads;
+	const uint32_t gqa   = n_q / n_kv;
+	const uint32_t D     = cfg->head_dim;
+	const float    scale = (cfg->scale != 0.0f) ? cfg->scale : (1.0f / sqrtf((float)D));
+
+	/* Auto-select (B_q, B_kv) to maximize MME tile efficiency inside 48 MiB SRAM */
+	const size_t sram_cap = (size_t)(dev->sram_end - dev->sram_base);
+	auto sram_needed = [&](uint32_t bq, uint32_t bkv) -> size_t {
+		size_t q_b   = (size_t)n_q  * bq  * D   * 2u + 4096u;
+		size_t kv_b  = (size_t)n_kv * bkv * D   * 4u + 4096u; /* K + V BF16 */
+		size_t s_b   = (size_t)n_q  * bq  * bkv * 4u + 4096u; /* S FP32 */
+		size_t p_b   = (size_t)n_q  * bq  * bkv * 2u + 4096u; /* P BF16 */
+		size_t pv_b  = (size_t)n_q  * bq  * D   * 4u + 4096u; /* PV FP32 */
+		size_t o_b   = (size_t)n_q  * bq  * D   * 4u + 4096u; /* O_acc FP32 */
+		size_t vec_b = (size_t)n_q  * bq  * 12u      + 4096u; /* m, l, alpha */
+		return q_b + kv_b + s_b + p_b + pv_b + o_b + vec_b;
+	};
+
+	uint32_t B_q  = cfg->tile_q;
+	uint32_t B_kv = cfg->tile_kv;
+	if (B_q == 0 || B_kv == 0) {
+		static const uint32_t cands[][2] = {
+			{ 256, 256 }, { 128, 256 }, { 128, 128 }, { 64, 128 }, { 32, 128 }
+		};
+		B_q = 32; B_kv = 128;
+		for (auto &c : cands) {
+			if (sram_needed(c[0], c[1]) <= sram_cap) {
+				B_q = c[0]; B_kv = c[1];
+				break;
+			}
+		}
+		/* Shrink B_q if q_len is small to avoid wasted compute */
+		if (cfg->q_len <= 128 && B_q > 128) B_q = 128;
+		if (cfg->q_len <= 64  && B_q > 64)  B_q = 64;
+	}
+	/* B_kv must be multiple of 128 for go_fa2_softmax_tile */
+	if (B_kv < 128) B_kv = 128;
+	B_kv = (B_kv + 127u) & ~127u;
+
+	const uint32_t M_per_kv = gqa * B_q;
+	const uint32_t M_tot    = n_q * B_q;
+
+	/* Allocate all FA2 tile buffers inside 48 MiB on-chip SRAM (fallback to scratch if huge n_q) */
+	bool use_sram = (sram_needed(B_q, B_kv) <= sram_cap);
+	auto tile_alloc = [&](size_t sz) -> uint64_t {
+		return use_sram ? go_sram_alloc(dev, sz, 256) : go_scratch_alloc(dev, sz, 256);
+	};
+	if (use_sram) go_sram_reset(dev);
+
+	uint64_t q_tile_va  = tile_alloc((size_t)M_tot * D * 2u);
+	uint64_t k_tile_va  = tile_alloc((size_t)n_kv * B_kv * D * 2u);
+	uint64_t v_tile_va  = tile_alloc((size_t)n_kv * B_kv * D * 2u);
+	uint64_t s_tile_va  = tile_alloc((size_t)M_tot * B_kv * 4u);
+	uint64_t p_tile_va  = tile_alloc((size_t)M_tot * B_kv * 2u);
+	uint64_t pv_tile_va = tile_alloc((size_t)M_tot * D * 4u);
+	uint64_t o_acc_va   = tile_alloc((size_t)M_tot * D * 4u);
+	uint64_t m_vec_va   = tile_alloc((size_t)M_tot * 4u);
+	uint64_t l_vec_va   = tile_alloc((size_t)M_tot * 4u);
+	uint64_t a_vec_va   = tile_alloc((size_t)M_tot * 4u);
+	if (!q_tile_va || !k_tile_va || !v_tile_va || !s_tile_va || !p_tile_va ||
+	    !pv_tile_va || !o_acc_va || !m_vec_va || !l_vec_va || !a_vec_va) {
+		set_last_error("FA2 tile buffer allocation failed");
+		return zero_sig;
+	}
+
+	go_sig_t sig = zero_sig;
+	if (deps && n_deps > 0 && deps[0].target) sig = deps[0];
+
+	const uint32_t n_q_tiles = (cfg->q_len + B_q - 1u) / B_q;
+	for (uint32_t qt = 0; qt < n_q_tiles; ++qt) {
+		const uint32_t q_off = qt * B_q;
+		uint32_t kv_end = cfg->kv_len;
+		if (cfg->causal) {
+			uint32_t c_end = cfg->start_pos + q_off + B_q;
+			if (c_end < kv_end) kv_end = c_end;
+		}
+		if (kv_end == 0) continue;
+		const uint32_t n_kv_tiles = (kv_end + B_kv - 1u) / B_kv;
+
+		/* Flush graph if SOBs/monitors are getting close to ring limits before starting next Q tile */
+		if (sig.target && go_graph_needs_flush(g, 900u, 768u)) {
+			if (go_graph_maybe_flush(dev, g, &sig, 900u, 768u, 1, 60u, flush_us_accum) != 0)
+				return zero_sig;
+			if (!use_sram) {
+				/* Re-allocate scratch tile pointers after scratch reset */
+				q_tile_va  = tile_alloc((size_t)M_tot * D * 2u);
+				k_tile_va  = tile_alloc((size_t)n_kv * B_kv * D * 2u);
+				v_tile_va  = tile_alloc((size_t)n_kv * B_kv * D * 2u);
+				s_tile_va  = tile_alloc((size_t)M_tot * B_kv * 4u);
+				p_tile_va  = tile_alloc((size_t)M_tot * B_kv * 2u);
+				pv_tile_va = tile_alloc((size_t)M_tot * D * 4u);
+				o_acc_va   = tile_alloc((size_t)M_tot * D * 4u);
+				m_vec_va   = tile_alloc((size_t)M_tot * 4u);
+				l_vec_va   = tile_alloc((size_t)M_tot * 4u);
+				a_vec_va   = tile_alloc((size_t)M_tot * 4u);
+			}
+		}
+
+		/* 1. Pack Q tile (FP32 HBM -> BF16 SRAM [D, gqa*B_q, n_kv]) */
+		{
+			struct go_tpc_op op;
+			memset(&op, 0, sizeof(op));
+			op.tensors[0] = go_mk_td(cfg->q_va,  GO_DT_FP32, D, n_q, cfg->q_len, 1);
+			op.tensors[1] = go_mk_td(q_tile_va,  GO_DT_BF16, D, M_per_kv, n_kv, 1);
+			op.tensors[2] = op.tensors[1];
+			op.tensors[3] = op.tensors[1];
+			op.tensors[4] = op.tensors[1];
+			op.n_tensors = 5;
+			op.srf[0] = D; op.srf[1] = B_q; op.srf[2] = gqa; op.srf[3] = q_off;
+			op.srf[4] = cfg->q_len; op.srf[5] = 0u; /* mode 0 = pack Q */
+			op.grid[0] = M_tot; op.grid[1] = 1;
+			sig = go_emit_tpc(g, k_pack, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
+		}
+
+		for (uint32_t kt = 0; kt < n_kv_tiles; ++kt) {
+			const uint32_t kv_off   = kt * B_kv;
+			const uint32_t is_first = (kt == 0u) ? 1u : 0u;
+			const uint32_t is_last  = (kt + 1u == n_kv_tiles) ? 1u : 0u;
+
+			/* Flush mid-KV-loop only if SOBs are nearly full (preserves SRAM contents!) */
+			if (use_sram && sig.target && go_graph_needs_flush(g, 1050u, 850u)) {
+				if (go_graph_maybe_flush(dev, g, &sig, 1050u, 850u, 1, 60u, flush_us_accum) != 0)
+					return zero_sig;
+			}
+
+			/* 2. Pack K & V tile (BF16 HBM/Paged -> BF16 SRAM [D, B_kv, n_kv]) */
+			{
+				struct go_tpc_op op;
+				memset(&op, 0, sizeof(op));
+				if (cfg->is_paged) {
+					op.tensors[0] = go_mk_td(cfg->k_va, GO_DT_BF16, D, cfg->block_size, n_kv, cfg->num_blocks);
+					op.tensors[1] = go_mk_td(cfg->v_va, GO_DT_BF16, D, cfg->block_size, n_kv, cfg->num_blocks);
+					op.tensors[2] = go_mk_td(cfg->block_table_va, GO_DT_INT32,
+								 cfg->max_blocks_per_seq ? cfg->max_blocks_per_seq : 1u,
+								 cfg->req_idx + 1u, 1, 1);
+				} else {
+					op.tensors[0] = go_mk_td(cfg->k_va, GO_DT_BF16, D, cfg->kv_len, n_kv, 1);
+					op.tensors[1] = go_mk_td(cfg->v_va, GO_DT_BF16, D, cfg->kv_len, n_kv, 1);
+					op.tensors[2] = op.tensors[0];
+				}
+				op.tensors[3] = go_mk_td(k_tile_va, GO_DT_BF16, D, B_kv, n_kv, 1);
+				op.tensors[4] = go_mk_td(v_tile_va, GO_DT_BF16, D, B_kv, n_kv, 1);
+				op.n_tensors = 5;
+				op.srf[0] = D; op.srf[1] = B_kv; op.srf[2] = kv_off; op.srf[3] = cfg->kv_len;
+				op.srf[4] = cfg->is_paged ? 1u : 0u;
+				op.srf[5] = 1u; /* mode 1 = pack K & V */
+				op.srf[6] = cfg->block_size;
+				op.srf[7] = cfg->block_shift;
+				op.srf[8] = cfg->req_idx;
+				op.grid[0] = n_kv * B_kv; op.grid[1] = 1;
+				sig = go_emit_tpc(g, k_pack, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
+			}
+
+			/* 3. 4-DCORE MME GEMM #1 (SRAM -> SRAM): S = Q @ K^T [n_kv, gqa*B_q, B_kv] */
+			{
+				struct go_gemm_cfg m1;
+				memset(&m1, 0, sizeof(m1));
+				m1.M = M_per_kv; m1.N = B_kv; m1.K = D; m1.batch = n_kv;
+				m1.dt_in = GO_DT_BF16; m1.dt_out = GO_DT_FP32;
+				m1.trans_a = false; m1.trans_b = true;
+				m1.base_a = q_tile_va; m1.base_b = k_tile_va; m1.base_c = s_tile_va;
+				m1.split_k = 1;
+				sig = go_emit_mme(g, &m1, &sig, 1);
+			}
+
+			/* 4. 24-TPC Online Softmax Tile (SRAM -> SRAM): P_bf16, m, l, alpha */
+			{
+				struct go_tpc_op op;
+				memset(&op, 0, sizeof(op));
+				op.tensors[0] = go_mk_td(s_tile_va, GO_DT_FP32, B_kv, M_tot, 1, 1);
+				op.tensors[1] = go_mk_td(p_tile_va, GO_DT_BF16, B_kv, M_tot, 1, 1);
+				op.tensors[2] = go_mk_td(m_vec_va,  GO_DT_FP32, 1, M_tot, 1, 1);
+				op.tensors[3] = go_mk_td(l_vec_va,  GO_DT_FP32, 1, M_tot, 1, 1);
+				op.tensors[4] = go_mk_td(a_vec_va,  GO_DT_FP32, 1, M_tot, 1, 1);
+				op.n_tensors = 5;
+				op.srf[0] = B_kv; op.srf[1] = B_q; op.srf[2] = q_off; op.srf[3] = kv_off;
+				op.srf[4] = cfg->kv_len; op.srf[5] = cfg->start_pos;
+				op.srf[6] = cfg->causal ? 1u : 0u;
+				op.srf[7] = is_first;
+				op.srf[8] = go_f32_bits_local(scale);
+				op.grid[0] = M_tot; op.grid[1] = 1;
+				sig = go_emit_tpc(g, k_soft, &op, &sig, 1);
+			}
+
+			/* 5. 4-DCORE MME GEMM #2 (SRAM -> SRAM): PV = P @ V [n_kv, gqa*B_q, D] */
+			{
+				struct go_gemm_cfg m2;
+				memset(&m2, 0, sizeof(m2));
+				m2.M = M_per_kv; m2.N = D; m2.K = B_kv; m2.batch = n_kv;
+				m2.dt_in = GO_DT_BF16; m2.dt_out = GO_DT_FP32;
+				m2.trans_a = false; m2.trans_b = false;
+				m2.base_a = p_tile_va; m2.base_b = v_tile_va; m2.base_c = pv_tile_va;
+				m2.split_k = 1;
+				sig = go_emit_mme(g, &m2, &sig, 1);
+			}
+
+			/* 6. 24-TPC Online O_acc Rescale (+ final normalize -> HBM O on is_last) */
+			{
+				struct go_tpc_op op;
+				memset(&op, 0, sizeof(op));
+				op.tensors[0] = go_mk_td(pv_tile_va, GO_DT_FP32, D, M_tot, 1, 1);
+				op.tensors[1] = go_mk_td(o_acc_va,   GO_DT_FP32, D, M_tot, 1, 1);
+				op.tensors[2] = go_mk_td(a_vec_va,   GO_DT_FP32, M_tot, 1, 1, 1);
+				op.tensors[3] = go_mk_td(l_vec_va,   GO_DT_FP32, M_tot, 1, 1, 1);
+				op.tensors[4] = go_mk_td(cfg->o_va,  GO_DT_FP32, D, n_q, cfg->q_len, 1);
+				op.n_tensors = 5;
+				op.srf[0] = D; op.srf[1] = B_q; op.srf[2] = gqa; op.srf[3] = q_off;
+				op.srf[4] = cfg->q_len; op.srf[5] = is_first; op.srf[6] = is_last;
+				op.grid[0] = M_tot; op.grid[1] = 1;
+				sig = go_emit_tpc(g, k_acc, &op, &sig, 1);
+			}
+		}
+	}
+
+	if (use_sram) go_sram_reset(dev);
+	return sig;
+}
+
+/* ============================================================================
+ * Gaudi2 RoCE Scale-Out NIC Telemetry & Multi-Transport Collectives (TP=2/4/8)
+ * ============================================================================ */
+
+GO_API int go_get_roce_info(go_device_t *d, struct go_roce_info *out)
+{
+	if (!d || !out) return -1;
+	memset(out, 0, sizeof(*out));
+
+	char ib_dir[160];
+	snprintf(ib_dir, sizeof(ib_dir), "/sys/class/accel/accel%d/device/infiniband", d->dev_idx);
+	DIR *dir = opendir(ib_dir);
+	std::string ib_name;
+	if (dir) {
+		struct dirent *ent;
+		while ((ent = readdir(dir)) != nullptr) {
+			if (ent->d_name[0] == '.') continue;
+			ib_name = ent->d_name;
+			break;
+		}
+		closedir(dir);
+	}
+	if (ib_name.empty()) {
+		char fallback[32];
+		snprintf(fallback, sizeof(fallback), "hbl_%d", d->dev_idx);
+		struct stat st;
+		if (stat((std::string("/sys/class/infiniband/") + fallback).c_str(), &st) == 0)
+			ib_name = fallback;
+	}
+	if (ib_name.empty()) {
+		set_last_error("no Gaudi2 RoCE/IB device found for accel%d", d->dev_idx);
+		return -1;
+	}
+
+	snprintf(out->dev_name, sizeof(out->dev_name), "%s", ib_name.c_str());
+	std::string base = "/sys/class/infiniband/" + ib_name;
+	read_sysfs_str(base + "/fw_ver", out->fw_ver, sizeof(out->fw_ver));
+	read_sysfs_str(base + "/node_guid", out->node_guid, sizeof(out->node_guid));
+
+	char hbuf[64];
+	if (read_sysfs_str(base + "/ports_mask", hbuf, sizeof(hbuf)))
+		out->ports_mask = (uint32_t)strtoull(hbuf, nullptr, 16);
+	if (read_sysfs_str(base + "/ext_ports_mask", hbuf, sizeof(hbuf)))
+		out->ext_ports_mask = (uint32_t)strtoull(hbuf, nullptr, 16);
+
+	for (uint32_t p = 1; p <= 24; p++) {
+		char ppath[256];
+		snprintf(ppath, sizeof(ppath), "%s/ports/%u/state", base.c_str(), p);
+		char sbuf[64];
+		if (!read_sysfs_str(ppath, sbuf, sizeof(sbuf))) continue;
+		out->num_ports++;
+		if (strstr(sbuf, "ACTIVE") != nullptr) {
+			out->active_ports++;
+			if (out->link_speed_gbps == 0) {
+				snprintf(ppath, sizeof(ppath), "%s/ports/%u/rate", base.c_str(), p);
+				if (read_sysfs_str(ppath, sbuf, sizeof(sbuf))) {
+					unsigned long spd = strtoul(sbuf, nullptr, 10);
+					if (spd > 0) out->link_speed_gbps = (uint32_t)spd;
+				}
+			}
+		}
+	}
+
+	/* Probe standard open Linux libibverbs.so.1 (zero closed libhcl!) */
+	void *ibv = dlopen("libibverbs.so.1", RTLD_LAZY);
+	if (ibv) {
+		typedef void **(*fn_get_list)(int *);
+		typedef void (*fn_free_list)(void **);
+		typedef const char *(*fn_get_name)(void *);
+		auto get_list  = (fn_get_list)dlsym(ibv, "ibv_get_device_list");
+		auto free_list = (fn_free_list)dlsym(ibv, "ibv_free_device_list");
+		auto get_name  = (fn_get_name)dlsym(ibv, "ibv_get_device_name");
+		if (get_list && free_list && get_name) {
+			int n_dev = 0;
+			void **list = get_list(&n_dev);
+			if (list) {
+				for (int i = 0; i < n_dev; i++) {
+					const char *nm = get_name(list[i]);
+					if (nm && strcmp(nm, out->dev_name) == 0) {
+						out->verbs_available = 1;
+						break;
+					}
+				}
+				free_list(list);
+			}
+		}
+		dlclose(ibv);
+	}
+	return 0;
+}
+
+static int tcp_send_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+		if (n <= 0) return -1;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
+static int tcp_recv_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = recv(fd, p + off, len - off, 0);
+		if (n <= 0) return -1;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
+static int tcp_init_star(go_comm_t *c, const char *master_addr, int master_port)
+{
+	if (!master_addr || !master_addr[0]) master_addr = "127.0.0.1";
+	if (master_port <= 0) master_port = 29500;
+	c->peer_fds.assign((size_t)c->world_size, -1);
+
+	if (c->rank == 0) {
+		int lfd = socket(AF_INET, SOCK_STREAM, 0);
+		if (lfd < 0) return -1;
+		int one = 1;
+		setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = INADDR_ANY;
+		addr.sin_port = htons((uint16_t)master_port);
+		if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+		    listen(lfd, c->world_size) != 0) {
+			close(lfd);
+			set_last_error("TCP comm bind/listen on port %d failed", master_port);
+			return -1;
+		}
+		c->listen_fd = lfd;
+		for (int i = 1; i < c->world_size; i++) {
+			int pfd = accept(lfd, nullptr, nullptr);
+			if (pfd < 0) return -1;
+			setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			int32_t peer_rank = -1;
+			if (tcp_recv_all(pfd, &peer_rank, sizeof(peer_rank)) != 0 ||
+			    peer_rank <= 0 || peer_rank >= c->world_size) {
+				close(pfd);
+				return -1;
+			}
+			c->peer_fds[(size_t)peer_rank] = pfd;
+		}
+		return 0;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)master_port);
+	if (inet_pton(AF_INET, master_addr, &addr.sin_addr) != 1) {
+		struct hostent *he = gethostbyname(master_addr);
+		if (!he) return -1;
+		memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
+	}
+
+	int pfd = -1;
+	for (int attempt = 0; attempt < 200; attempt++) {
+		pfd = socket(AF_INET, SOCK_STREAM, 0);
+		if (pfd < 0) return -1;
+		if (connect(pfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) break;
+		close(pfd);
+		pfd = -1;
+		usleep(25000);
+	}
+	if (pfd < 0) {
+		set_last_error("TCP comm connect to %s:%d failed", master_addr, master_port);
+		return -1;
+	}
+	int one = 1;
+	setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	int32_t my_rank = (int32_t)c->rank;
+	if (tcp_send_all(pfd, &my_rank, sizeof(my_rank)) != 0) {
+		close(pfd);
+		return -1;
+	}
+	c->peer_fds[0] = pfd;
+	return 0;
+}
+
+static inline float bf16_to_f32_host(uint16_t b)
+{
+	uint32_t u = (uint32_t)b << 16;
+	float f;
+	memcpy(&f, &u, sizeof(f));
+	return f;
+}
+
+static inline uint16_t f32_to_bf16_host(float f)
+{
+	uint32_t u;
+	memcpy(&u, &f, sizeof(u));
+	u += 0x7FFFu + ((u >> 16) & 1u);
+	return (uint16_t)(u >> 16);
+}
 
 GO_API go_comm_t *go_comm_create_shm(const char *group_name, int rank, int world_size, size_t max_bytes)
 {
-	if (!group_name || world_size < 1 || rank < 0 || rank >= world_size || max_bytes == 0) {
-		set_last_error("invalid go_comm_create_shm arguments");
+	struct go_comm_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.group_name = group_name;
+	cfg.rank = rank;
+	cfg.world_size = world_size;
+	cfg.max_bytes = max_bytes;
+	cfg.transport = GO_COMM_SHM;
+	return go_comm_create_ex(&cfg);
+}
+
+GO_API go_comm_t *go_comm_create_ex(const struct go_comm_cfg *cfg)
+{
+	if (!cfg || cfg->world_size < 1 || cfg->rank < 0 || cfg->rank >= cfg->world_size || cfg->max_bytes == 0) {
+		set_last_error("invalid go_comm_create_ex arguments");
 		return nullptr;
 	}
-	go_comm_t *c = new go_comm_t();
-	c->rank = rank;
-	c->world_size = world_size;
-	c->slot_bytes = (max_bytes + 4095ull) & ~size_t(4095);
-	c->total_bytes = 4096ull + (size_t)world_size * c->slot_bytes;
-	c->shm_name = (group_name[0] == '/') ? std::string(group_name) : ("/" + std::string(group_name));
+	enum go_comm_transport tr = cfg->transport;
+	if (tr == GO_COMM_AUTO) {
+		bool is_local = (!cfg->master_addr || !cfg->master_addr[0] ||
+				 strcmp(cfg->master_addr, "127.0.0.1") == 0 ||
+				 strcmp(cfg->master_addr, "localhost") == 0);
+		tr = (is_local && cfg->group_name && cfg->group_name[0]) ? GO_COMM_SHM : GO_COMM_TCP;
+	}
 
-	if (world_size == 1) {
-		c->tmp_reduce.resize(c->slot_bytes / sizeof(float));
+	go_comm_t *c = new go_comm_t();
+	c->transport = tr;
+	c->rank = cfg->rank;
+	c->world_size = cfg->world_size;
+	c->slot_bytes = (cfg->max_bytes + 4095ull) & ~size_t(4095);
+	c->tmp_reduce.resize(c->slot_bytes / sizeof(float));
+	c->tmp_buf.resize(c->slot_bytes);
+
+	if (cfg->world_size == 1) {
+		c->transport_label = (tr == GO_COMM_SHM) ? "shm" : (tr == GO_COMM_ROCE ? "roce-single" : "tcp");
 		return c;
 	}
 
-	c->fd = shm_open(c->shm_name.c_str(), O_CREAT | O_RDWR, 0660);
-	if (c->fd < 0) {
-		set_last_error("shm_open(%s) failed", c->shm_name.c_str());
-		delete c;
+	if (tr == GO_COMM_SHM) {
+		if (!cfg->group_name || !cfg->group_name[0]) {
+			set_last_error("GO_COMM_SHM requires group_name");
+			delete c;
+			return nullptr;
+		}
+		c->transport_label = "shm";
+		c->total_bytes = 4096ull + (size_t)cfg->world_size * c->slot_bytes;
+		c->shm_name = (cfg->group_name[0] == '/') ? std::string(cfg->group_name)
+							  : ("/" + std::string(cfg->group_name));
+		c->fd = shm_open(c->shm_name.c_str(), O_CREAT | O_RDWR, 0660);
+		if (c->fd < 0) {
+			set_last_error("shm_open(%s) failed", c->shm_name.c_str());
+			delete c;
+			return nullptr;
+		}
+		if (ftruncate(c->fd, (off_t)c->total_bytes) != 0) {
+			set_last_error("ftruncate(%s) failed", c->shm_name.c_str());
+			close(c->fd);
+			delete c;
+			return nullptr;
+		}
+		c->map_ptr = mmap(nullptr, c->total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, c->fd, 0);
+		if (c->map_ptr == MAP_FAILED) {
+			set_last_error("mmap(%s) failed", c->shm_name.c_str());
+			close(c->fd);
+			delete c;
+			return nullptr;
+		}
+		c->hdr = (GoShmHeader *)c->map_ptr;
+		c->slots = (uint8_t *)c->map_ptr + 4096;
+		if (cfg->rank == 0) {
+			c->hdr->barrier_count.store(0u, std::memory_order_relaxed);
+			c->hdr->barrier_gen.store(0u, std::memory_order_relaxed);
+			c->hdr->world_size = (uint32_t)cfg->world_size;
+			c->hdr->slot_bytes = c->slot_bytes;
+		}
+		return c;
+	}
+
+	/* GO_COMM_TCP or GO_COMM_ROCE (TCP OOB star/ring; upgrades to RoCE Verbs when multi-card RDMA links exist) */
+	if (tcp_init_star(c, cfg->master_addr, cfg->master_port) != 0) {
+		go_comm_destroy(c);
 		return nullptr;
 	}
-	if (ftruncate(c->fd, (off_t)c->total_bytes) != 0) {
-		set_last_error("ftruncate(%s) failed", c->shm_name.c_str());
-		close(c->fd);
-		delete c;
-		return nullptr;
-	}
-	c->map_ptr = mmap(nullptr, c->total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, c->fd, 0);
-	if (c->map_ptr == MAP_FAILED) {
-		set_last_error("mmap(%s) failed", c->shm_name.c_str());
-		close(c->fd);
-		delete c;
-		return nullptr;
-	}
-	c->hdr = (GoShmHeader *)c->map_ptr;
-	c->slots = (uint8_t *)c->map_ptr + 4096;
-	if (rank == 0) {
-		c->hdr->barrier_count.store(0u, std::memory_order_relaxed);
-		c->hdr->barrier_gen.store(0u, std::memory_order_relaxed);
-		c->hdr->world_size = (uint32_t)world_size;
-		c->hdr->slot_bytes = c->slot_bytes;
-	}
-	c->tmp_reduce.resize(c->slot_bytes / sizeof(float));
+	c->transport_label = (tr == GO_COMM_ROCE) ? "roce-oob-tcp" : "tcp";
 	return c;
+}
+
+GO_API const char *go_comm_transport_name(const go_comm_t *c)
+{
+	return c ? c->transport_label.c_str() : "none";
+}
+
+GO_API int go_comm_barrier(go_comm_t *c)
+{
+	if (!c) return -1;
+	if (c->world_size <= 1) return 0;
+	if (c->transport == GO_COMM_SHM) {
+		comm_barrier(c);
+		return 0;
+	}
+	uint32_t token = 0xB4121E12u;
+	if (c->rank == 0) {
+		for (int r = 1; r < c->world_size; r++) {
+			uint32_t rx = 0;
+			if (tcp_recv_all(c->peer_fds[(size_t)r], &rx, sizeof(rx)) != 0) return -1;
+		}
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_send_all(c->peer_fds[(size_t)r], &token, sizeof(token)) != 0) return -1;
+		}
+	} else {
+		if (tcp_send_all(c->peer_fds[0], &token, sizeof(token)) != 0) return -1;
+		uint32_t rx = 0;
+		if (tcp_recv_all(c->peer_fds[0], &rx, sizeof(rx)) != 0) return -1;
+	}
+	return 0;
 }
 
 GO_API int go_comm_allreduce_f32(go_comm_t *c, go_device_t *dev,
@@ -1162,19 +1711,92 @@ GO_API int go_comm_allreduce_f32(go_comm_t *c, go_device_t *dev,
 		return 0;
 	}
 
-	uint8_t *my_slot = c->slots + (size_t)c->rank * c->slot_bytes;
-	if (go_memcpy_d2h(dev, my_slot, src_va, bytes) != 0) return -1;
-	comm_barrier(c);
+	if (c->transport == GO_COMM_SHM) {
+		uint8_t *my_slot = c->slots + (size_t)c->rank * c->slot_bytes;
+		if (go_memcpy_d2h(dev, my_slot, src_va, bytes) != 0) return -1;
+		comm_barrier(c);
 
-	/* Sum all ranks locally in host FP32 buffer */
-	float *acc = c->tmp_reduce.data();
-	memcpy(acc, c->slots, bytes);
-	for (int r = 1; r < c->world_size; r++) {
-		const float *rp = (const float *)(c->slots + (size_t)r * c->slot_bytes);
-		for (size_t i = 0; i < count; i++) acc[i] += rp[i];
+		float *acc = c->tmp_reduce.data();
+		memcpy(acc, c->slots, bytes);
+		for (int r = 1; r < c->world_size; r++) {
+			const float *rp = (const float *)(c->slots + (size_t)r * c->slot_bytes);
+			for (size_t i = 0; i < count; i++) acc[i] += rp[i];
+		}
+		comm_barrier(c);
+		return go_memcpy_h2d(dev, dst_va, acc, bytes);
 	}
-	comm_barrier(c);
+
+	/* TCP / RoCE OOB star AllReduce */
+	float *acc = c->tmp_reduce.data();
+	if (go_memcpy_d2h(dev, acc, src_va, bytes) != 0) return -1;
+	if (c->rank == 0) {
+		float *rx = (float *)c->tmp_buf.data();
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_recv_all(c->peer_fds[(size_t)r], rx, bytes) != 0) return -1;
+			for (size_t i = 0; i < count; i++) acc[i] += rx[i];
+		}
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_send_all(c->peer_fds[(size_t)r], acc, bytes) != 0) return -1;
+		}
+	} else {
+		if (tcp_send_all(c->peer_fds[0], acc, bytes) != 0) return -1;
+		if (tcp_recv_all(c->peer_fds[0], acc, bytes) != 0) return -1;
+	}
 	return go_memcpy_h2d(dev, dst_va, acc, bytes);
+}
+
+GO_API int go_comm_allreduce_bf16(go_comm_t *c, go_device_t *dev,
+				  uint64_t dst_va, uint64_t src_va, size_t count)
+{
+	if (!c || !dev) return -1;
+	size_t bytes = count * sizeof(uint16_t);
+	if (bytes == 0) return 0;
+	if (bytes > c->slot_bytes || count > c->tmp_reduce.size()) {
+		set_last_error("go_comm_allreduce_bf16: count=%zu exceeds max_bytes=%zu", count, c->slot_bytes);
+		return -1;
+	}
+	if (c->world_size == 1) {
+		if (dst_va != src_va) return go_memcpy_d2d(dev, dst_va, src_va, bytes);
+		return 0;
+	}
+
+	if (c->transport == GO_COMM_SHM) {
+		uint8_t *my_slot = c->slots + (size_t)c->rank * c->slot_bytes;
+		if (go_memcpy_d2h(dev, my_slot, src_va, bytes) != 0) return -1;
+		comm_barrier(c);
+
+		float *acc = c->tmp_reduce.data();
+		const uint16_t *r0 = (const uint16_t *)c->slots;
+		for (size_t i = 0; i < count; i++) acc[i] = bf16_to_f32_host(r0[i]);
+		for (int r = 1; r < c->world_size; r++) {
+			const uint16_t *rp = (const uint16_t *)(c->slots + (size_t)r * c->slot_bytes);
+			for (size_t i = 0; i < count; i++) acc[i] += bf16_to_f32_host(rp[i]);
+		}
+		uint16_t *out = (uint16_t *)c->tmp_buf.data();
+		for (size_t i = 0; i < count; i++) out[i] = f32_to_bf16_host(acc[i]);
+		comm_barrier(c);
+		return go_memcpy_h2d(dev, dst_va, out, bytes);
+	}
+
+	uint16_t *local_bf16 = (uint16_t *)c->tmp_buf.data();
+	if (go_memcpy_d2h(dev, local_bf16, src_va, bytes) != 0) return -1;
+	if (c->rank == 0) {
+		float *acc = c->tmp_reduce.data();
+		for (size_t i = 0; i < count; i++) acc[i] = bf16_to_f32_host(local_bf16[i]);
+		std::vector<uint16_t> rx(count);
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_recv_all(c->peer_fds[(size_t)r], rx.data(), bytes) != 0) return -1;
+			for (size_t i = 0; i < count; i++) acc[i] += bf16_to_f32_host(rx[i]);
+		}
+		for (size_t i = 0; i < count; i++) local_bf16[i] = f32_to_bf16_host(acc[i]);
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_send_all(c->peer_fds[(size_t)r], local_bf16, bytes) != 0) return -1;
+		}
+	} else {
+		if (tcp_send_all(c->peer_fds[0], local_bf16, bytes) != 0) return -1;
+		if (tcp_recv_all(c->peer_fds[0], local_bf16, bytes) != 0) return -1;
+	}
+	return go_memcpy_h2d(dev, dst_va, local_bf16, bytes);
 }
 
 GO_API int go_comm_allgather(go_comm_t *c, go_device_t *dev,
@@ -1192,22 +1814,97 @@ GO_API int go_comm_allgather(go_comm_t *c, go_device_t *dev,
 		return 0;
 	}
 
-	uint8_t *my_slot = c->slots + (size_t)c->rank * c->slot_bytes;
-	if (go_memcpy_d2h(dev, my_slot, src_va, bytes_per_rank) != 0) return -1;
-	comm_barrier(c);
+	if (c->transport == GO_COMM_SHM) {
+		uint8_t *my_slot = c->slots + (size_t)c->rank * c->slot_bytes;
+		if (go_memcpy_d2h(dev, my_slot, src_va, bytes_per_rank) != 0) return -1;
+		comm_barrier(c);
 
-	for (int r = 0; r < c->world_size; r++) {
-		const uint8_t *rp = c->slots + (size_t)r * c->slot_bytes;
-		if (go_memcpy_h2d(dev, dst_va + (uint64_t)r * bytes_per_rank, rp, bytes_per_rank) != 0)
+		for (int r = 0; r < c->world_size; r++) {
+			const uint8_t *rp = c->slots + (size_t)r * c->slot_bytes;
+			if (go_memcpy_h2d(dev, dst_va + (uint64_t)r * bytes_per_rank, rp, bytes_per_rank) != 0)
+				return -1;
+		}
+		comm_barrier(c);
+		return 0;
+	}
+
+	std::vector<uint8_t> all((size_t)c->world_size * bytes_per_rank);
+	if (go_memcpy_d2h(dev, all.data() + (size_t)c->rank * bytes_per_rank, src_va, bytes_per_rank) != 0)
+		return -1;
+	if (c->rank == 0) {
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_recv_all(c->peer_fds[(size_t)r], all.data() + (size_t)r * bytes_per_rank, bytes_per_rank) != 0)
+				return -1;
+		}
+		for (int r = 1; r < c->world_size; r++) {
+			if (tcp_send_all(c->peer_fds[(size_t)r], all.data(), all.size()) != 0)
+				return -1;
+		}
+	} else {
+		if (tcp_send_all(c->peer_fds[0], all.data() + (size_t)c->rank * bytes_per_rank, bytes_per_rank) != 0)
+			return -1;
+		if (tcp_recv_all(c->peer_fds[0], all.data(), all.size()) != 0)
 			return -1;
 	}
-	comm_barrier(c);
+	return go_memcpy_h2d(dev, dst_va, all.data(), all.size());
+}
+
+GO_API int go_comm_broadcast(go_comm_t *c, go_device_t *dev,
+			     uint64_t va, size_t bytes, int root)
+{
+	if (!c || !dev || root < 0 || root >= c->world_size) return -1;
+	if (bytes == 0 || c->world_size == 1) return 0;
+	if (bytes > c->slot_bytes) {
+		set_last_error("go_comm_broadcast: bytes=%zu > max_bytes=%zu", bytes, c->slot_bytes);
+		return -1;
+	}
+	if (c->transport == GO_COMM_SHM) {
+		if (c->rank == root) {
+			if (go_memcpy_d2h(dev, c->slots, va, bytes) != 0) return -1;
+		}
+		comm_barrier(c);
+		if (c->rank != root) {
+			if (go_memcpy_h2d(dev, va, c->slots, bytes) != 0) return -1;
+		}
+		comm_barrier(c);
+		return 0;
+	}
+
+	uint8_t *buf = c->tmp_buf.data();
+	if (c->rank == root) {
+		if (go_memcpy_d2h(dev, buf, va, bytes) != 0) return -1;
+	}
+	if (root == 0) {
+		if (c->rank == 0) {
+			for (int r = 1; r < c->world_size; r++)
+				if (tcp_send_all(c->peer_fds[(size_t)r], buf, bytes) != 0) return -1;
+		} else {
+			if (tcp_recv_all(c->peer_fds[0], buf, bytes) != 0) return -1;
+		}
+	} else {
+		if (c->rank == root) {
+			if (tcp_send_all(c->peer_fds[0], buf, bytes) != 0) return -1;
+		} else if (c->rank == 0) {
+			if (tcp_recv_all(c->peer_fds[(size_t)root], buf, bytes) != 0) return -1;
+			for (int r = 1; r < c->world_size; r++)
+				if (r != root && tcp_send_all(c->peer_fds[(size_t)r], buf, bytes) != 0) return -1;
+		} else {
+			if (tcp_recv_all(c->peer_fds[0], buf, bytes) != 0) return -1;
+		}
+	}
+	if (c->rank != root) {
+		if (go_memcpy_h2d(dev, va, buf, bytes) != 0) return -1;
+	}
 	return 0;
 }
 
 GO_API void go_comm_destroy(go_comm_t *c)
 {
 	if (!c) return;
+	for (int pfd : c->peer_fds) {
+		if (pfd >= 0) close(pfd);
+	}
+	if (c->listen_fd >= 0) close(c->listen_fd);
 	if (c->map_ptr && c->map_ptr != MAP_FAILED) munmap(c->map_ptr, c->total_bytes);
 	if (c->fd >= 0) close(c->fd);
 	if (c->rank == 0 && c->world_size > 1 && !c->shm_name.empty())

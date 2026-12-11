@@ -19,7 +19,7 @@ extern "C" {
 #define GO_API __attribute__((visibility("default")))
 
 #define GO_VERSION_MAJOR 0u
-#define GO_VERSION_MINOR 1u
+#define GO_VERSION_MINOR 2u
 #define GO_VERSION_PATCH 0u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
@@ -209,15 +209,99 @@ GO_API int  go_graph_maybe_flush(go_device_t *dev, go_graph_t *g, go_sig_t *sig_
 				 uint32_t timeout_s, double *us_accum);
 
 /* ============================================================================
- * Multi-Card Collective Primitives (TP Foundation over POSIX SHM + PDMA)
+ * High-Level MME-Tiled SRAM Prefill FlashAttention-2 (4-DCORE MME + 48 MB SRAM)
  * ============================================================================ */
 
-GO_API go_comm_t *go_comm_create_shm(const char *group_name, int rank, int world_size, size_t max_bytes);
-GO_API int        go_comm_allreduce_f32(go_comm_t *comm, go_device_t *dev,
+struct go_fa2_prefill_cfg {
+	uint32_t q_len;        /* number of query tokens in this sequence */
+	uint32_t kv_len;       /* total KV length visible (start_pos + q_len) */
+	uint32_t start_pos;    /* position of query token 0 (0 for full prefill, >0 for APC continuation) */
+	uint32_t n_q_heads;
+	uint32_t n_kv_heads;
+	uint32_t head_dim;     /* e.g. 64, 128, 256 */
+	float    scale;        /* 0 -> auto 1/sqrt(head_dim) */
+	bool     causal;       /* true for causal LM prefill */
+	bool     is_paged;     /* false: contiguous BF16 K/V [D, kv_len, n_kv]; true: paged BF16 pools */
+	uint32_t block_size;   /* paged only: power-of-2 block size (e.g. 128) */
+	uint32_t block_shift;  /* paged only: log2(block_size) (e.g. 7) */
+	uint32_t num_blocks;   /* paged only: total blocks in KV pool */
+	uint32_t max_blocks_per_seq; /* paged only: stride of block_table */
+	uint32_t req_idx;      /* paged only: row index in block_tables */
+
+	/* Input/Output VAs:
+	 * Q: FP32 [D, n_q_heads, q_len] (token-major, same as vLLM q_va)
+	 * K, V: BF16 contiguous [D, kv_len, n_kv_heads] OR paged [D, block_size, n_kv_heads, num_blocks]
+	 * O: FP32 [D, n_q_heads, q_len] (token-major, same as vLLM attn_out_va) */
+	uint64_t q_va;
+	uint64_t k_va;
+	uint64_t v_va;
+	uint64_t block_table_va; /* paged only: INT32 [max_blocks_per_seq] for this req (or full table + req_idx) */
+	uint64_t o_va;
+
+	/* Optional tile overrides (0 = auto-selected to fit cleanly in 48 MiB SRAM) */
+	uint32_t tile_q;
+	uint32_t tile_kv;
+};
+
+/* Emit MME-tiled FlashAttention-2 into `g`, using 48 MiB on-chip SRAM for Q/K/V/S/P/O tiles.
+ * Automatically flushes intermediate graphs via `go_graph_maybe_flush` if SOB/monitor limits approach. */
+GO_API go_sig_t go_emit_flash_attn_prefill_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_fa2_prefill_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps,
+	double *flush_us_accum);
+
+/* ============================================================================
+ * Gaudi2 RoCE Scale-Out NIC Telemetry & Multi-Transport Collectives (TP=2/4/8)
+ * ============================================================================ */
+
+struct go_roce_info {
+	char     dev_name[32];      /* e.g. "hbl_0" */
+	char     fw_ver[64];
+	char     node_guid[32];
+	uint32_t num_ports;         /* 24 on Gaudi2 HL-225 */
+	uint32_t active_ports;      /* ports currently in ACTIVE state */
+	uint32_t ports_mask;        /* bitmask of enabled ports */
+	uint32_t ext_ports_mask;    /* bitmask of scale-out external ports */
+	uint32_t link_speed_gbps;   /* per-port speed if active (e.g. 100) */
+	int      verbs_available;   /* 1 if libibverbs.so.1 opens hbl_N cleanly */
+};
+
+GO_API int go_get_roce_info(go_device_t *dev, struct go_roce_info *out);
+
+enum go_comm_transport {
+	GO_COMM_AUTO = 0, /* SHM for local ranks, RoCE if active RDMA links exist, else TCP */
+	GO_COMM_SHM  = 1, /* POSIX shared memory + PDMA (single-node multi-card) */
+	GO_COMM_TCP  = 2, /* Zero-dependency TCP ring collectives (multi-node / loopback) */
+	GO_COMM_ROCE = 3, /* RDMA Verbs over Gaudi2 hbl_N RoCE NIC (falls back to TCP if link down) */
+};
+
+struct go_comm_cfg {
+	const char            *group_name;
+	int                    rank;
+	int                    world_size;
+	size_t                 max_bytes;
+	enum go_comm_transport transport;
+	const char            *master_addr; /* TCP/RoCE OOB rendezvous host (default "127.0.0.1") */
+	int                    master_port; /* TCP/RoCE OOB rendezvous port (default 29500) */
+	int                    roce_port;   /* 1..24 for hbl_N (0 = auto first active port) */
+};
+
+GO_API go_comm_t  *go_comm_create_shm(const char *group_name, int rank, int world_size, size_t max_bytes);
+GO_API go_comm_t  *go_comm_create_ex(const struct go_comm_cfg *cfg);
+GO_API const char *go_comm_transport_name(const go_comm_t *comm);
+GO_API int         go_comm_barrier(go_comm_t *comm);
+GO_API int         go_comm_allreduce_f32(go_comm_t *comm, go_device_t *dev,
+				       uint64_t dst_va, uint64_t src_va, size_t count);
+GO_API int         go_comm_allreduce_bf16(go_comm_t *comm, go_device_t *dev,
 					uint64_t dst_va, uint64_t src_va, size_t count);
-GO_API int        go_comm_allgather(go_comm_t *comm, go_device_t *dev,
-				    uint64_t dst_va, uint64_t src_va, size_t bytes_per_rank);
-GO_API void       go_comm_destroy(go_comm_t *comm);
+GO_API int         go_comm_allgather(go_comm_t *comm, go_device_t *dev,
+				   uint64_t dst_va, uint64_t src_va, size_t bytes_per_rank);
+GO_API int         go_comm_broadcast(go_comm_t *comm, go_device_t *dev,
+				   uint64_t va, size_t bytes, int root);
+GO_API void        go_comm_destroy(go_comm_t *comm);
 
 #ifdef __cplusplus
 }
