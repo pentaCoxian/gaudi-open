@@ -1,0 +1,5 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/GaudiOpenTargets.cmake")
+set(GAUDI_OPEN_KERNELS_DIR "@PACKAGE_GAUDI_OPEN_INSTALL_KERNELSDIR@")
+check_required_components(GaudiOpen)

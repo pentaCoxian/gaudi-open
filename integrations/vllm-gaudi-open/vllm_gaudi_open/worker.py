@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+"""vLLM V1 Worker powered directly by standalone libgaudi_open.so (ZERO SynapseAI)."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Optional
+
+import torch
+import torch.nn as nn
+
+from vllm.logger import init_logger
+from vllm.utils.mem_constants import GiB_bytes
+from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
+
+from .model_runner import GaudiOpenModelRunner
+from .runtime import GaudiOpenDevice, audit_loaded_libs
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.outputs import ModelRunnerOutput
+
+logger = init_logger(__name__)
+
+
+class GaudiOpenWorker(WorkerBase):
+    """vLLM V1 Worker executing models on Gaudi2 via standalone libgaudi_open.so."""
+
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        local_rank: int,
+        rank: int,
+        distributed_init_method: str,
+        is_driver_worker: bool = False,
+    ) -> None:
+        super().__init__(
+            vllm_config=vllm_config,
+            local_rank=local_rank,
+            rank=rank,
+            distributed_init_method=distributed_init_method,
+            is_driver_worker=is_driver_worker,
+        )
+        self.dev: Optional[GaudiOpenDevice] = None
+        self.model_runner: Optional[GaudiOpenModelRunner] = None  # type: ignore[assignment]
+
+    def init_device(self) -> None:
+        self.device = torch.device("cpu")
+        set_random_seed(self.model_config.seed)
+
+        if hasattr(torch, "accelerator") and not torch.accelerator.is_available():
+            torch.accelerator.empty_cache = lambda: None  # type: ignore[assignment]
+
+        from vllm.distributed import (
+            ensure_model_parallel_initialized,
+            init_distributed_environment,
+        )
+
+        init_distributed_environment(
+            world_size=self.parallel_config.world_size,
+            rank=self.rank,
+            distributed_init_method=self.distributed_init_method,
+            local_rank=self.local_rank,
+            backend="gloo",
+        )
+        ensure_model_parallel_initialized(
+            self.parallel_config.tensor_parallel_size,
+            self.parallel_config.pipeline_parallel_size,
+        )
+
+        self.dev = GaudiOpenDevice(self.local_rank)
+        info = self.dev.get_info()
+        tel = self.dev.get_telemetry()
+        clean, forbidden = audit_loaded_libs()
+        if not clean:
+            raise RuntimeError(
+                f"Forbidden closed Intel libraries detected in process maps: {forbidden}"
+            )
+        logger.info(
+            "GaudiOpenWorker initialized device %d (%s, %.1f GiB HBM, %d mW, %d C, %d MHz) — ZERO SynapseAI verified.",
+            info.dev_idx,
+            info.name.decode("utf-8", errors="ignore"),
+            info.hbm_total_bytes / GiB_bytes,
+            tel.power_mw,
+            tel.temp_c,
+            tel.clk_cur_mhz,
+        )
+
+        self.model_runner = GaudiOpenModelRunner(self.vllm_config, self.dev)
+
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        assert self.model_runner is not None
+        self.model_runner.load_model()
+
+    def get_model(self) -> nn.Module:
+        assert self.model_runner is not None
+        return self.model_runner.model
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        assert self.model_runner is not None
+        return self.model_runner.get_kv_cache_spec()
+
+    def determine_available_memory(self) -> int:
+        assert self.dev is not None and self.model_runner is not None
+        info = self.dev.get_info()
+        # Reserve 6 GiB headroom for activation workspaces, persistent .gplan decode buckets, and scratch
+        headroom = 6 * GiB_bytes
+        usable = max(1 * GiB_bytes, int(info.hbm_free_bytes) - headroom)
+        util = float(self.cache_config.gpu_memory_utilization)
+        avail = int(usable * min(max(util, 0.1), 0.90))
+        # Cap to 40 GiB by default if util*usable is huge so KV allocation stays fast & leaves generous .gplan headroom
+        avail = min(avail, int(40 * GiB_bytes))
+        logger.info(
+            "GaudiOpenWorker HBM available for Paged KV cache: %.2f GiB (free=%.2f GiB, util=%.2f).",
+            avail / GiB_bytes,
+            info.hbm_free_bytes / GiB_bytes,
+            util,
+        )
+        return avail
+
+    def initialize_from_config(self, kv_cache_configs: list[KVCacheConfig]) -> None:
+        assert self.model_runner is not None
+        kv_cfg = kv_cache_configs[self.rank] if isinstance(kv_cache_configs, list) else kv_cache_configs
+        self.model_runner.initialize_kv_cache(kv_cfg)
+
+    def compile_or_warm_up_model(self) -> CompilationTimes:
+        return CompilationTimes(language_model=0.0, encoder=0.0)
+
+    def get_supported_tasks(self) -> tuple[str, ...]:
+        return ("generate",)
+
+    def execute_model(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> Optional["ModelRunnerOutput"]:
+        assert self.model_runner is not None
+        return self.model_runner.execute_model(scheduler_output)
+
+    def sample_tokens(
+        self, grammar_output: Optional["GrammarOutput"]
+    ) -> "ModelRunnerOutput":
+        assert self.model_runner is not None
+        return self.model_runner.sample_tokens(grammar_output)
+
+    def take_draft_token_ids(self) -> Any:
+        return None
+
+    def execute_dummy_batch(self) -> None:
+        return
+
+    def get_kv_connector_handshake_metadata(self) -> Any:
+        return None
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        if self.model_runner is not None:
+            self.model_runner.update_max_model_len(max_model_len)
+
+    def sleep(self, level: int = 1) -> None:
+        return
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        return
+
+    def profile(self, is_start: bool = True, profile_prefix: Optional[str] = None) -> None:
+        return
+
+    def shutdown(self) -> None:
+        if self.dev is not None:
+            self.dev.close()
+            self.dev = None
+            logger.info("GaudiOpenWorker closed libgaudi_open.so device cleanly.")

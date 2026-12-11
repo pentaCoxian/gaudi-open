@@ -1,0 +1,12 @@
+prefix=${pcfiledir}/@GAUDI_OPEN_PC_PREFIX_REL@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+kernelsdir=${prefix}/@CMAKE_INSTALL_DATADIR@/gaudi-open/kernels
+
+Name: gaudi-open
+Description: Generic Open-Source User-Space Driver & 26-Queue .gplan Graph Runtime for Intel Gaudi2 (HL-225)
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lgaudi_open
+Libs.private: -lm -lpthread
+Cflags: -I${includedir}

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+"""vllm_gaudi_open — Generic Open-Source Gaudi2 vLLM Platform Plugin backed by libgaudi_open.so."""
+from __future__ import annotations
+
+import ctypes.util
+import os
+from pathlib import Path
+
+
+def find_gaudi_open_lib() -> str | None:
+    """Locate libgaudi_open.so without hardcoded user-specific paths."""
+    env_p = os.environ.get("GAUDI_OPEN_LIB")
+    if env_p and os.path.exists(env_p):
+        return env_p
+
+    # Check relative to repository layout: integrations/vllm-gaudi-open/vllm_gaudi_open/ -> ../../../build/
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "libgaudi_open.so",
+        here.parent.parent.parent / "build" / "libgaudi_open.so",
+        Path("/usr/local/lib/libgaudi_open.so"),
+        Path("/usr/lib/libgaudi_open.so"),
+        Path("/usr/lib/x86_64-linux-gnu/libgaudi_open.so"),
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+
+    found = ctypes.util.find_library("gaudi_open")
+    return found
+
+
+def register() -> str | None:
+    """vLLM platform plugin entry point (zero SynapseAI / zero habana_frameworks)."""
+    if not os.path.exists("/dev/accel/accel0"):
+        return None
+    if not find_gaudi_open_lib():
+        return None
+    return "vllm_gaudi_open.platform.GaudiOpenPlatform"
