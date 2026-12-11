@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(gaudi-open VERSION 0.2.0 LANGUAGES C CXX)
+project(gaudi-open VERSION 0.3.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -58,6 +58,7 @@ endif()
 
 add_library(gaudi_open SHARED
     src/gaudi_open.cpp
+    src/go_rdma.cpp
     src/q4_graph.cpp
     src/mme_gen.c
     ${GAUDI_OPEN_EMBED_SRC}
@@ -114,6 +115,11 @@ if(GAUDI_OPEN_BUILD_TESTS)
     target_link_libraries(go_test_v02 PRIVATE gaudi_open m pthread)
     target_compile_options(go_test_v02 PRIVATE -O2 -Wall -Wextra)
     add_test(NAME go_test_v02 COMMAND go_test_v02)
+
+    add_executable(go_test_v03 tests/go_test_v03.cpp)
+    target_link_libraries(go_test_v03 PRIVATE gaudi_open m pthread)
+    target_compile_options(go_test_v03 PRIVATE -O2 -Wall -Wextra)
+    add_test(NAME go_test_v03 COMMAND go_test_v03)
 endif()
 
 # Install & package config

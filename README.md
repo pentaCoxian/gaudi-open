@@ -4,45 +4,53 @@
 
 `gaudi-open` talks directly to the mainline Linux `habanalabs` kernel driver (`/dev/accel/accelN`) with **zero SynapseAI, zero SCAL, zero `habana_frameworks`, zero `libhlml`, and zero closed Intel user-mode libraries**.
 
-`libgaudi_open.so` links only `libc`, `libm`, `libstdc++`, `libpthread`, and `librt`, and ships with **36 compiled-in pure-ALU open TPC kernels** (`lookup=0`, zero special-function LUT dependencies) so downstream engines (`llama.cpp`, `vLLM`, PyTorch `PrivateUse1`, custom C/C++/Python runtimes) run out-of-the-box.
+`libgaudi_open.so` links only `libc`, `libm`, `libstdc++`, `libpthread`, and `librt`, and ships with **38 compiled-in pure-ALU open TPC kernels** (`lookup=0`, zero special-function LUT dependencies) so downstream engines (`llama.cpp`, `vLLM`, PyTorch `PrivateUse1`, custom C/C++/Python runtimes) run out-of-the-box.
 
 ---
 
-## Highlights (v0.2.0)
+## Highlights (v0.3.0)
 
-- **Core Driver & Runtime (`libgaudi_open.so`, ABI `0x000200`, MIT)**:
+- **Core Driver & Runtime (`libgaudi_open.so`, ABI `0x000300`, MIT)**:
   - Clean-room 4-DCORE MME descriptor generator (`BF16`, `FP16`, `FP32`, `FP8_143`, `FP8_152`, `split_k`, batched & grouped GEMM).
-  - **MME-Tiled 48 MiB SRAM Prefill FlashAttention-2** (`go_emit_flash_attn_prefill_mme`): tiles `Q`, `K`, `V`, `S`, `P`, `PV`, and `O_acc` inside 48 MiB on-chip SRAM with 4-DCORE MME `Q@K^T` / `P@V` and 24-TPC online softmax (**`81.8×` faster** than pure-TPC FA at `S=2048`: `3.94 ms` vs `322.13 ms`, supporting both contiguous and paged APC layouts).
+  - **Direct `libibverbs` `RDMA_WRITE_WITH_IMM` Ring AllReduce & Direct-Neighbor TCP-Ring Transport** (`src/go_rdma.cpp`, `go_comm_get_stats`): zero compile-time `libibverbs-dev` dependency (runtime `dlopen("libibverbs.so.1")` RC QP over Gaudi2 `hbl_N` RoCE ports) with seamless bandwidth-optimal `2*(W-1)`-step Direct-Neighbor TCP-Ring fallback for `AllReduce` (FP32 & BF16), `AllGather`, `Broadcast`, and `Barrier`.
+  - **MME-Tiled 48 MiB SRAM Prefill FlashAttention-2** (`go_emit_flash_attn_prefill_mme`): tiles `Q`, `K`, `V`, `S`, `P`, `PV`, and `O_acc` inside 48 MiB on-chip SRAM with 4-DCORE MME `Q@K^T` / `P@V` and 24-TPC online softmax — now supporting **head-major Q/O layouts** (`q_head_major`, `o_head_major`) and **explicit FP32/FP16 additive attention masks** (`mask_mode=1/2`), powering `vLLM`, `llama.cpp`, and PyTorch `SDPA`.
   - 26-queue Upper-CP `.gplan` DAG compiler & single-`HL_IOCTL_CS` executor with self-clearing SOBs, automatic monitor-ring pressure tracking (`go_graph_needs_flush` / `go_graph_maybe_flush`), and resilient back-to-back `go_open()` context handoff.
   - Kernel-native asynchronous plan submission & fences (`go_plan_exec_async`, `go_fence_poll`, `go_fence_wait`).
   - 82 GiB coalescing HBM allocator, 2 GiB transient scratch arena, and **48 MiB on-chip SRAM bump allocator** (`go_sram_alloc`).
   - Zero-`libhlml` Linux sysfs/hwmon hardware telemetry (`go_get_telemetry`) and **zero-`libhcl` Gaudi2 RoCE scale-out NIC discovery** (`go_get_roce_info`: `hbl_0`, 24×100 Gbps ports, `libibverbs.so.1` probe).
-  - **Multi-Transport Collectives (`go_comm_create_ex`)**: POSIX SHM + PDMA (`GO_COMM_SHM`), zero-dependency TCP star/ring (`GO_COMM_TCP`), and RoCE OOB (`GO_COMM_ROCE`), with `AllReduce` (FP32 & BF16), `AllGather`, `Broadcast`, and `Barrier`.
   - Built-in `/proc/self/maps` self-audit (`go_audit_zero_synapse`), ABI versioning (`go_abi_version`), and non-aborting thread-local error reporting (`go_last_error`).
-- **36 Embedded Pure-ALU Open TPC Kernels (`kernels/`, MIT, `lookup=0`)**:
+- **38 Embedded Pure-ALU Open TPC Kernels (`kernels/`, MIT, `lookup=0`)**:
   - Casts (`F32↔BF16`, `F32↔F16`, dynamic per-row `F32→FP8_143`, `F32→Q8_0`), 4D strided copy, binary/unary/SwiGLU/GeGLU/ReGLU, RMSNorm/LayerNorm, Softmax (ALiBi + causal mask), RoPE (standard & NeoX + YaRN), `GET_ROWS`/`SET_ROWS`, FP32/BF16/F16 batched GQA GEMM.
-  - Quantized dequant & native 24-TPC GEMV (zero indirect-SLM arrays): `Q8_0`, `Q4_0`, `Q4_K`, **`Q5_K`**, `Q6_K`, and **`IQ4_XS`**.
-  - **MME-Tiled SRAM FlashAttention-2** (`go_fa2_pack_qkv`, `go_fa2_softmax_tile`, `go_fa2_rescale_acc`) + **Fused O(1)-memory Online-Softmax FlashAttention (`go_flash_attn_f32`)** supporting contiguous `ggml` (`F32`/`BF16`/`F16`/**`Q8_0`** KV) and **Paged Causal KV caches** (`go_paged_kv_scatter`).
-  - **Device-Side Fused Sparse MoE** (`go_moe_topk_softmax`, `go_moe_routed_gemv_bf16`, `go_moe_combine_f32`) with zero host sync and O(K) expert bandwidth.
+  - Quantized dequant & native 24-TPC GEMV: `Q8_0` (2D + **vectorized 4D strided `go_dequant_q8_0_4d`**), `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS`.
+  - **MME-Tiled SRAM FlashAttention-2** (`go_fa2_pack_qkv`, `go_fa2_softmax_tile`, `go_fa2_rescale_acc` with head-major & FP32/FP16 mask support) + **Fused O(1)-memory Online-Softmax FlashAttention (`go_flash_attn_f32`)** and **Paged Causal KV Scatter (`go_paged_kv_scatter`)**.
+  - **Device-Side Fused Sparse MoE** (`go_moe_topk_softmax`, `go_moe_routed_gemv_bf16`, **`go_moe_routed_gemv_fp8`**, `go_moe_combine_f32`) with zero host sync, O(K) expert bandwidth, and persistent `.gplan` compilation in both **BF16 and FP8_143**.
 - **Drop-In `llama.cpp` / `ggml` Backend (`integrations/ggml-gaudi/`, MIT)**:
-  - **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` passing on Gaudi2 silicon (`FP16`, `BF16`, `FP32`, `Q8_0`, `Q4_0`, `Q4_K`, **`Q5_K`**, `Q6_K`, **`IQ4_XS`**, `FLASH_ATTN_EXT`, and **`Q8_0` KV cache `-ctk q8_0 -ctv q8_0`**).
+  - **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` passing on Gaudi2 silicon.
+  - **Vectorized `Q8_0` KV Dequantization (`O(S)` once) + 4-DCORE MME-Tiled SRAM FlashAttention-2** directly inside `GGML_OP_FLASH_ATTN_EXT`: accelerates `llama-bench` `pp512` (`-fa 1 -ctk q8_0 -ctv q8_0`) by **`11.6×`** on `Q4_K_M` (`17.1 t/s` → **`198.82 t/s`**) and holds **`194.17 t/s`** at `pp2048`!
 - **Out-of-Tree `vLLM` V1 Platform Plugin (`integrations/vllm-gaudi-open/`, Apache-2.0)**:
   - Works with standard unmodified `vllm.LLM` and `vllm serve` OpenAI HTTP API (`TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS=gaudi_open`).
-  - **MME-Tiled SRAM Prefill FlashAttention-2** (`6.38×` faster end-to-end 2K prefill on `Qwen3-1.7B`), True **PagedAttention** + **APC**, **Persistent `.gplan` Decode Bucketing** (Dense & MoE), **Multi-Card Tensor Parallelism (`TP=2/4/8`)**, **Dynamic W8A8 FP8**, **Device-Side Fused Sparse MoE**, and **Lossless MTP Speculative Decoding (`GAUDI_OPEN_MTP_K=3`)**.
-- **Experimental PyTorch `PrivateUse1` Backend (`integrations/torch-gaudi-open/`, MIT)**:
-  - Native `device="gaudi_open"` (`torch.gaudi_open`) over `libgaudi_open.so` with Gaudi2 HBM `c10::Allocator`, PDMA copies, 4-DCORE MME (`mm`, `addmm`, `bmm`), and 24-TPC pure-ALU ops (`add`/`sub`/`mul`/`div`, `silu`/`gelu`/`relu`/`sigmoid`/`tanh`/`exp`/`sqrt`, `softmax`, `rms_norm`, `embedding`) + clean CPU fallback.
+  - **Checkpoint-Native MTP Draft Head** (auto-loads DeepSeek-V3 / Qwen3 / Qwen4 `mtp.*` Transformer layers & executes chained draft steps in 1 `HL_IOCTL_CS` per step on Gaudi2!) + **FP8_143 Sparse MoE** persistent `.gplan` (`GAUDI_OPEN_QUANT=fp8`) + MME-FA2 + PagedAttention + APC + Multi-Card TP (`TP=2/4/8`).
+- **PyTorch `PrivateUse1` Backend (`integrations/torch-gaudi-open/`, MIT)**:
+  - Native `device="gaudi_open"` (`torch.gaudi_open`) over `libgaudi_open.so` with Gaudi2 HBM `c10::Allocator`, PDMA copies, 4-DCORE MME (`mm`, `addmm`, `bmm`), **native MME-FA2 `F.scaled_dot_product_attention`** (causal, GQA, explicit masks), **full Autograd backward + in-place SGD/optimizer training on Gaudi2 HBM**, and **`torch.compile(model, backend="gaudi_open")`** compiling TorchDynamo FX graphs into a **single persistent `.gplan` (`7.71×` faster than eager!)**.
+- **Prebuilt GitHub Release Artifacts (`scripts/package_release.sh`)**:
+  - Prebuilt `.bin` kernel tarball (`-DGAUDI_OPEN_PREBUILT_KERNELS_DIR=...`, zero `tpc-clang` required), staged `libgaudi_open.so.0.3.0` tarball, prebuilt Python wheels (`vllm_gaudi_open`, `torch_gaudi_open`), and `SHA256SUMS.txt`.
 
 ---
 
 ## Silicon Verification & Benchmarks (Intel Gaudi2 HL-225)
 
-### Hardware Self-Tests (`ctest`: `go_test_core` + `go_test_kernels` + `go_test_v02` — `3 / 3` PASS in `1.59 s`)
-- `go_test_core` (`9 / 9` PASS): telemetry, HBM, 48 MiB SRAM MME GEMM (`max_err=0.00000`, `22.3 us`), FP16/FP32/FP8_143 MME, 36 embedded kernels, async fences (`21.4 us`), 4800-monitor auto-flush stress (`0.70 ms`), non-aborting errors, 2-rank SHM AllReduce + AllGather, `0` forbidden libs.
+### Hardware Self-Tests (`ctest`: `go_test_core` + `go_test_kernels` + `go_test_v02` + `go_test_v03` — `4 / 4` PASS in `2.20 s`)
+- `go_test_core` (`9 / 9` PASS): telemetry, HBM, 48 MiB SRAM MME GEMM (`max_err=0.00000`, `21.3 us`), FP16/FP32/FP8_143 MME, 38 embedded kernels, async fences (`20.8 us`), 4800-monitor auto-flush stress (`0.74 ms`), non-aborting errors, 2-rank SHM AllReduce + AllGather, `0` forbidden libs.
 - `go_test_kernels` (`4 / 4` PASS): `Q4_K` dequant `0.00000` / GEMV `0.00020`, `Q6_K` dequant `0.00000` / GEMV `0.00024`, Paged Causal FlashAttention `0.00098`, Dynamic FP8_143 MME `cos=0.998985`.
 - `go_test_v02` (`3 / 3` PASS):
-  - **MME-Tiled 48 MiB SRAM FlashAttention-2**: Paged APC `max_err = 0.00019`; `S = 2048` (`n_q=16, n_kv=8, D=128`): **`3.94 ms`** vs `322.13 ms` pure-TPC (**`81.81×` faster!**).
+  - **MME-Tiled 48 MiB SRAM FlashAttention-2**: Paged APC `max_err = 0.00019`; `S = 2048` (`n_q=16, n_kv=8, D=128`): **`3.94–4.49 ms`** vs `322.13 ms` pure-TPC (**`72–82×` faster!**).
   - **Gaudi2 RoCE Scale-Out NIC**: `hbl_0 | fw=1.24.1 | 24/24 active ports @ 100 Gbps | mask=0xffffff | ibverbs=1`.
-  - **Multi-Transport Collectives (`tcp`)**: FP32 AllReduce `err=0.000000`, BF16 AllReduce + AllGather + Broadcast + Barrier PASS.
+  - **Multi-Transport Collectives (`tcp-ring`)**: FP32 AllReduce `err=0.000000`, BF16 AllReduce + AllGather + Broadcast + Barrier PASS.
+- `go_test_v03` (`5 / 5` PASS):
+  - **4-Rank Direct-Neighbor Ring Collectives & RDMA Verbs Probe** (`tcp-ring` + `roce-fallback-tcp-ring`, `ring_steps=6 = 2*(W-1)`): non-divisible FP32 (`4099`) + BF16 AllReduce, AllGather, Broadcast (`root=2`), and Barrier PASS.
+  - **Strided 4D `Q8_0` Dequant + Head-Major FP16-Masked MME-FA2**: **`cos = 0.999999`** (`104.1 us`).
+  - **Device-Side `FP8_143` Sparse-Routed MoE GEMV**: **`cos = 0.999938`** (`164.8 us`).
+  - **Zero-SynapseAI audit**: `0` closed Intel libraries loaded.
 
 ### `vLLM` V1 (`vllm-gaudi-open`: MME FA2 + PagedAttention + APC + TP + Fused MoE `.gplan` + MTP)
 64 output tokens per request (`ignore_eos=True`), zero SynapseAI verified via `/proc/*/maps`:
@@ -56,18 +64,24 @@
 - **MME-Tiled SRAM Prefill FlashAttention-2** (`Qwen3-1.7B`, `2,048`-token prompt): `10.519 s` (pure-TPC) → **`1.650 s` (`6.38×` faster end-to-end, `cos=1.000000`, `top1_match=True`)**.
 - **Automatic Prefix Caching (APC)** (~420-token shared prefix across 3×128-token KV pages): `1,055.2 ms` cold → **`309.1 ms` warm (`3.41×` faster)**.
 - **Multi-Card Tensor Parallelism (`TP=2` vs `TP=1` on `Qwen3-1.7B`)**: **`cos = 0.999991`**, `rank0_vs_rank1_diff = 0.000000`, `top1_match = True`.
-- **Device-Side Fused Sparse MoE Persistent `.gplan`** (8 experts, top-2 vs PyTorch CPU): **`cos = 0.999980`**, `top1_match = True`, **`306.9 us`** persistent `.gplan` decode (zero host round-trips).
-- **Lossless MTP Speculative Decoding (`GAUDI_OPEN_MTP_K=3` on `vllm.LLM` `Qwen3-1.7B`)**: `151.0 tok/s` (`k=0`) → **`189.9 tok/s` (`k=3`, `1.26×` speedup, `96/96` exact lossless token parity)**; 4-token persistent `.gplan` verifier runs in `8.12 ms`.
+- **Device-Side Fused Sparse MoE Persistent `.gplan`** (8 experts, top-2 vs PyTorch CPU):
+  - **BF16 MoE**: **`cos = 0.999992`**, `245.5 us` persistent `.gplan` (zero host round-trips).
+  - **FP8_143 MoE (`GAUDI_OPEN_QUANT=fp8`)**: **`cos = 0.997866`**, `414.8 us` persistent `.gplan` (`2×` smaller expert HBM footprint).
+- **Checkpoint-Native MTP Draft Head (`mtp.*` Transformer layer + `eh_proj` on Gaudi2)**: **`cos = 0.999990`** (BF16) / **`cos = 0.997060`** (FP8) vs PyTorch CPU, matching all 3 chained draft tokens bit-for-bit; falls back seamlessly to prompt-lookup drafting on models without `mtp.*` weights (`151.0` → `189.9 tok/s`, `1.26×` lossless on `Qwen3-1.7B`).
 
 ### `llama.cpp` (`ggml-gaudi`)
-- **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` PASS (`+204` new op tests for `Q5_K`, `IQ4_XS`, `CPY`/`SET_ROWS` `F32→Q8_0`, and `Q8_0` KV cache `FLASH_ATTN_EXT`).
-- `Qwen2.5-1.5B-Instruct`:
-  - `Q4_K_M` (`-ngl 99 -fa 1`): `170.25 t/s` (`pp512`), `22.95 t/s` (`tg64`).
-  - `Q5_K_M` + **`Q8_0` KV cache** (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`): coherent greedy output, `16.94 t/s` (`tg64`).
-  - `IQ4_XS` + **`Q8_0` KV cache** (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`): coherent greedy output, `18.81 t/s` (`tg64`).
+- **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` PASS (`1,343 / 1,343` `FLASH_ATTN_EXT` including `F16`/`BF16`/`Q8_0` KV caches up to `kv=16384`).
+- `Qwen2.5-1.5B-Instruct` with **Vectorized 4D `Q8_0` KV Dequant + MME-Tiled SRAM FA2** (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`):
+  - `Q4_K_M`: **`198.82 t/s`** (`pp512`, **`11.6×` faster** than `v0.2.0`'s `17.1 t/s`!) and **`194.17 t/s`** (`pp2048` — virtually flat scaling at 4× context!).
+  - `Q5_K_M`: **`106.91 t/s`** (`pp512`, **`6.25×` faster**), `18.28 t/s` (`tg64`).
+  - `IQ4_XS`: **`111.87 t/s`** (`pp512`, **`6.54×` faster**), `21.79 t/s` (`tg64`).
 
 ### PyTorch `PrivateUse1` (`torch.gaudi_open`)
-- `4 / 4` hardware self-tests PASS (`HBM + PDMA`, 4-DCORE MME `BF16`/`FP32`/`BMM`, 24-TPC ops, and end-to-end `torch.nn.Module` SwiGLU block: **`cos = 1.000000`**, `mme=6`, `tpc=28`, `pdma=34`, `0` SynapseAI libs).
+- **`7 / 7`** hardware self-tests PASS (`0` SynapseAI libs):
+  - HBM + PDMA, 4-DCORE MME (`BF16`/`FP32`/`BMM`), 24-TPC pure-ALU ops, and eager `SwiGLUBlock` (`cos = 1.000000`).
+  - **Native MME-FA2 `F.scaled_dot_product_attention`**: causal GQA `cos = 0.999996`, explicit FP32-masked GQA `cos = 0.999996`.
+  - **Full Autograd + SGD Training on Gaudi2 HBM**: exact gradient parity vs CPU (`grad_err = 0.000000`), 20-step SGD+momentum loss `1.0127 → 0.0431`.
+  - **`torch.compile(model, backend="gaudi_open")` Single-CS `.gplan`**: `cos = 1.000000`, **`0.18 ms`** compiled vs `1.40 ms` eager (**`7.71×` faster!**).
 
 ---
 
@@ -125,13 +139,13 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tests/test_torch_gaudi_open.py
 
 ---
 
-## Roadmap (`v0.3.0`)
+## Roadmap (`v0.4.0`)
 
-1. **Direct RDMA Verbs `RDMA_WRITE` Ring AllReduce** over Gaudi2 `hbl_N` RoCE ports (`libibverbs` QP fast-path for multi-node `TP=8` / `EP=8`).
-2. **Vectorized `Q8_0` Prefill FlashAttention & MME-Tiled FA2 in `ggml-gaudi`** (`10×` faster `Q8_0` KV prefill in `llama.cpp`).
-3. **Checkpoint-Native MTP Draft Head Weights** (Qwen4 / DeepSeek-V3 `mtp.*` Transformer layer) & FP8 Sparse MoE in `vllm-gaudi-open`.
-4. **Expanded PyTorch `PrivateUse1` Op Coverage** (`scaled_dot_product_attention`, autograd backward kernels, and `torch.compile` graph capture into `.gplan`).
-5. **Prebuilt GitHub Release Artifacts** (`.bin` kernel tarball, pre-installed `libgaudi_open.so`, and wheels).
+1. **GPUDirect-Style HBM-DMA-BUF RDMA (`ibv_reg_dmabuf_mr`)** for zero-host-bounce Gaudi2-to-Gaudi2 RoCE collectives on multi-card HL-225 nodes.
+2. **FlashAttention-2 Backward Pass & Fused AdamW Kernel** in `torch-gaudi-open` for full Transformer pretraining / LoRA fine-tuning on `torch.gaudi_open`.
+3. **Dynamic Shape & Subgraph Partitioning in `torch.compile(backend="gaudi_open")`** (including SDPA + Attention blocks inside `.gplan`).
+4. **Native Block-Scaled FP8 (`weight_scale_inv`) & W4A8 MoE Kernels** for direct zero-dequant loading of 35B–671B FP8 MoE checkpoints (`Qwen4-35B-A3B-FP8`, DeepSeek-V3/R1).
+5. **Multi-Card Expert Parallelism (`EP=2/4/8`)** with RDMA All-to-All token dispatch in `vllm-gaudi-open`.
 
 ---
 

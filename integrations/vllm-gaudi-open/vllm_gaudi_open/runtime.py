@@ -341,6 +341,7 @@ _OPEN_KERNEL_NAMES = (
     "go_flash_attn_f32",
     "go_moe_topk_softmax",
     "go_moe_routed_gemv_bf16",
+    "go_moe_routed_gemv_fp8",
     "go_moe_combine_f32",
 )
 

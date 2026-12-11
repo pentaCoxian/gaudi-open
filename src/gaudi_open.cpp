@@ -9,6 +9,7 @@
 #include "mme_gen.h"
 #include "gd2_tpc_util.h"
 #include "q4_graph.h"
+#include "go_rdma.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -274,9 +275,10 @@ struct go_comm {
 	void        *map_ptr = nullptr;
 	GoShmHeader *hdr = nullptr;
 	uint8_t     *slots = nullptr;
-	/* TCP / RoCE OOB peer sockets: rank 0 holds peer_fds[1..W-1]; rank r>0 holds peer_fds[0] */
-	std::vector<int> peer_fds;
-	int          listen_fd = -1;
+	/* v0.3: Direct libibverbs RDMA_WRITE_WITH_IMM / Direct-Neighbor TCP-Ring communicator */
+	go_ring_comm_t *ring = nullptr;
+	uint64_t        shm_ops = 0;
+	uint64_t        shm_bytes = 0;
 	std::vector<float>   tmp_reduce;
 	std::vector<uint8_t> tmp_buf;
 };
@@ -403,7 +405,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.2.0";
+	return "0.3.0";
 }
 
 GO_API const char *go_last_error(void)
@@ -465,9 +467,8 @@ GO_API int go_device_count(void)
 	for (int i = 0; i < 8; i++) {
 		char path[64];
 		snprintf(path, sizeof(path), "/dev/accel/accel%d", i);
-		int fd = open(path, O_RDWR);
-		if (fd >= 0) {
-			close(fd);
+		struct stat st;
+		if (stat(path, &st) == 0 && S_ISCHR(st.st_mode)) {
 			count++;
 		}
 	}
@@ -1259,7 +1260,9 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 		{
 			struct go_tpc_op op;
 			memset(&op, 0, sizeof(op));
-			op.tensors[0] = go_mk_td(cfg->q_va,  GO_DT_FP32, D, n_q, cfg->q_len, 1);
+			op.tensors[0] = cfg->q_head_major
+				? go_mk_td(cfg->q_va, GO_DT_FP32, D, cfg->q_len, n_q, 1)
+				: go_mk_td(cfg->q_va, GO_DT_FP32, D, n_q, cfg->q_len, 1);
 			op.tensors[1] = go_mk_td(q_tile_va,  GO_DT_BF16, D, M_per_kv, n_kv, 1);
 			op.tensors[2] = op.tensors[1];
 			op.tensors[3] = op.tensors[1];
@@ -1267,6 +1270,7 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 			op.n_tensors = 5;
 			op.srf[0] = D; op.srf[1] = B_q; op.srf[2] = gqa; op.srf[3] = q_off;
 			op.srf[4] = cfg->q_len; op.srf[5] = 0u; /* mode 0 = pack Q */
+			op.srf[6] = cfg->q_head_major ? 1u : 0u;
 			op.grid[0] = M_tot; op.grid[1] = 1;
 			sig = go_emit_tpc(g, k_pack, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
 		}
@@ -1326,17 +1330,26 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 			{
 				struct go_tpc_op op;
 				memset(&op, 0, sizeof(op));
+				int mm = ((cfg->mask_mode == 1 || cfg->mask_mode == 2) && cfg->mask_va) ? cfg->mask_mode : 0;
+				uint32_t m_s1 = cfg->mask_stride1 ? cfg->mask_stride1 : cfg->kv_len;
 				op.tensors[0] = go_mk_td(s_tile_va, GO_DT_FP32, B_kv, M_tot, 1, 1);
 				op.tensors[1] = go_mk_td(p_tile_va, GO_DT_BF16, B_kv, M_tot, 1, 1);
 				op.tensors[2] = go_mk_td(m_vec_va,  GO_DT_FP32, 1, M_tot, 1, 1);
 				op.tensors[3] = go_mk_td(l_vec_va,  GO_DT_FP32, 1, M_tot, 1, 1);
 				op.tensors[4] = go_mk_td(a_vec_va,  GO_DT_FP32, 1, M_tot, 1, 1);
-				op.n_tensors = 5;
+				if (mm == 1)
+					op.tensors[5] = go_mk_td(cfg->mask_va, GO_DT_FP32, m_s1, cfg->q_len, 1, 1);
+				else if (mm == 2)
+					op.tensors[5] = go_mk_td(cfg->mask_va, GO_DT_FP16, m_s1, cfg->q_len, 1, 1);
+				else
+					op.tensors[5] = op.tensors[0];
+				op.n_tensors = 6;
 				op.srf[0] = B_kv; op.srf[1] = B_q; op.srf[2] = q_off; op.srf[3] = kv_off;
 				op.srf[4] = cfg->kv_len; op.srf[5] = cfg->start_pos;
 				op.srf[6] = cfg->causal ? 1u : 0u;
 				op.srf[7] = is_first;
 				op.srf[8] = go_f32_bits_local(scale);
+				op.srf[9] = (uint32_t)mm;
 				op.grid[0] = M_tot; op.grid[1] = 1;
 				sig = go_emit_tpc(g, k_soft, &op, &sig, 1);
 			}
@@ -1361,10 +1374,13 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 				op.tensors[1] = go_mk_td(o_acc_va,   GO_DT_FP32, D, M_tot, 1, 1);
 				op.tensors[2] = go_mk_td(a_vec_va,   GO_DT_FP32, M_tot, 1, 1, 1);
 				op.tensors[3] = go_mk_td(l_vec_va,   GO_DT_FP32, M_tot, 1, 1, 1);
-				op.tensors[4] = go_mk_td(cfg->o_va,  GO_DT_FP32, D, n_q, cfg->q_len, 1);
+				op.tensors[4] = cfg->o_head_major
+					? go_mk_td(cfg->o_va, GO_DT_FP32, D, cfg->q_len, n_q, 1)
+					: go_mk_td(cfg->o_va, GO_DT_FP32, D, n_q, cfg->q_len, 1);
 				op.n_tensors = 5;
 				op.srf[0] = D; op.srf[1] = B_q; op.srf[2] = gqa; op.srf[3] = q_off;
 				op.srf[4] = cfg->q_len; op.srf[5] = is_first; op.srf[6] = is_last;
+				op.srf[7] = cfg->o_head_major ? 1u : 0u;
 				op.grid[0] = M_tot; op.grid[1] = 1;
 				sig = go_emit_tpc(g, k_acc, &op, &sig, 1);
 			}
@@ -1466,102 +1482,6 @@ GO_API int go_get_roce_info(go_device_t *d, struct go_roce_info *out)
 	return 0;
 }
 
-static int tcp_send_all(int fd, const void *buf, size_t len)
-{
-	const uint8_t *p = (const uint8_t *)buf;
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
-		if (n <= 0) return -1;
-		off += (size_t)n;
-	}
-	return 0;
-}
-
-static int tcp_recv_all(int fd, void *buf, size_t len)
-{
-	uint8_t *p = (uint8_t *)buf;
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = recv(fd, p + off, len - off, 0);
-		if (n <= 0) return -1;
-		off += (size_t)n;
-	}
-	return 0;
-}
-
-static int tcp_init_star(go_comm_t *c, const char *master_addr, int master_port)
-{
-	if (!master_addr || !master_addr[0]) master_addr = "127.0.0.1";
-	if (master_port <= 0) master_port = 29500;
-	c->peer_fds.assign((size_t)c->world_size, -1);
-
-	if (c->rank == 0) {
-		int lfd = socket(AF_INET, SOCK_STREAM, 0);
-		if (lfd < 0) return -1;
-		int one = 1;
-		setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		struct sockaddr_in addr;
-		memset(&addr, 0, sizeof(addr));
-		addr.sin_family = AF_INET;
-		addr.sin_addr.s_addr = INADDR_ANY;
-		addr.sin_port = htons((uint16_t)master_port);
-		if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-		    listen(lfd, c->world_size) != 0) {
-			close(lfd);
-			set_last_error("TCP comm bind/listen on port %d failed", master_port);
-			return -1;
-		}
-		c->listen_fd = lfd;
-		for (int i = 1; i < c->world_size; i++) {
-			int pfd = accept(lfd, nullptr, nullptr);
-			if (pfd < 0) return -1;
-			setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-			int32_t peer_rank = -1;
-			if (tcp_recv_all(pfd, &peer_rank, sizeof(peer_rank)) != 0 ||
-			    peer_rank <= 0 || peer_rank >= c->world_size) {
-				close(pfd);
-				return -1;
-			}
-			c->peer_fds[(size_t)peer_rank] = pfd;
-		}
-		return 0;
-	}
-
-	struct sockaddr_in addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons((uint16_t)master_port);
-	if (inet_pton(AF_INET, master_addr, &addr.sin_addr) != 1) {
-		struct hostent *he = gethostbyname(master_addr);
-		if (!he) return -1;
-		memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
-	}
-
-	int pfd = -1;
-	for (int attempt = 0; attempt < 200; attempt++) {
-		pfd = socket(AF_INET, SOCK_STREAM, 0);
-		if (pfd < 0) return -1;
-		if (connect(pfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) break;
-		close(pfd);
-		pfd = -1;
-		usleep(25000);
-	}
-	if (pfd < 0) {
-		set_last_error("TCP comm connect to %s:%d failed", master_addr, master_port);
-		return -1;
-	}
-	int one = 1;
-	setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-	int32_t my_rank = (int32_t)c->rank;
-	if (tcp_send_all(pfd, &my_rank, sizeof(my_rank)) != 0) {
-		close(pfd);
-		return -1;
-	}
-	c->peer_fds[0] = pfd;
-	return 0;
-}
-
 static inline float bf16_to_f32_host(uint16_t b)
 {
 	uint32_t u = (uint32_t)b << 16;
@@ -1601,7 +1521,7 @@ GO_API go_comm_t *go_comm_create_ex(const struct go_comm_cfg *cfg)
 		bool is_local = (!cfg->master_addr || !cfg->master_addr[0] ||
 				 strcmp(cfg->master_addr, "127.0.0.1") == 0 ||
 				 strcmp(cfg->master_addr, "localhost") == 0);
-		tr = (is_local && cfg->group_name && cfg->group_name[0]) ? GO_COMM_SHM : GO_COMM_TCP;
+		tr = (is_local && cfg->group_name && cfg->group_name[0]) ? GO_COMM_SHM : GO_COMM_ROCE;
 	}
 
 	go_comm_t *c = new go_comm_t();
@@ -1613,7 +1533,7 @@ GO_API go_comm_t *go_comm_create_ex(const struct go_comm_cfg *cfg)
 	c->tmp_buf.resize(c->slot_bytes);
 
 	if (cfg->world_size == 1) {
-		c->transport_label = (tr == GO_COMM_SHM) ? "shm" : (tr == GO_COMM_ROCE ? "roce-single" : "tcp");
+		c->transport_label = (tr == GO_COMM_SHM) ? "shm" : (tr == GO_COMM_ROCE ? "roce-single" : "tcp-ring");
 		return c;
 	}
 
@@ -1657,18 +1577,50 @@ GO_API go_comm_t *go_comm_create_ex(const struct go_comm_cfg *cfg)
 		return c;
 	}
 
-	/* GO_COMM_TCP or GO_COMM_ROCE (TCP OOB star/ring; upgrades to RoCE Verbs when multi-card RDMA links exist) */
-	if (tcp_init_star(c, cfg->master_addr, cfg->master_port) != 0) {
+	/* GO_COMM_TCP or GO_COMM_ROCE:
+	 * v0.3 Direct libibverbs RDMA_WRITE_WITH_IMM Ring (try_rdma=1 for ROCE)
+	 * with bandwidth-optimal 2*(W-1)-step Direct-Neighbor TCP-Ring fallback. */
+	char err_buf[256] = "";
+	int try_rdma = (tr == GO_COMM_ROCE) ? 1 : 0;
+	c->ring = go_ring_create(cfg->rank, cfg->world_size, c->slot_bytes,
+				 cfg->master_addr, cfg->master_port,
+				 cfg->roce_port, try_rdma, err_buf, sizeof(err_buf));
+	if (!c->ring) {
+		set_last_error("%s", err_buf[0] ? err_buf : "go_ring_create failed");
 		go_comm_destroy(c);
 		return nullptr;
 	}
-	c->transport_label = (tr == GO_COMM_ROCE) ? "roce-oob-tcp" : "tcp";
+	c->transport_label = go_ring_transport_name(c->ring);
 	return c;
 }
 
 GO_API const char *go_comm_transport_name(const go_comm_t *c)
 {
-	return c ? c->transport_label.c_str() : "none";
+	if (!c) return "none";
+	if (c->ring) return go_ring_transport_name(c->ring);
+	return c->transport_label.c_str();
+}
+
+GO_API int go_comm_get_stats(const go_comm_t *c, struct go_comm_stats *out)
+{
+	if (!c || !out) return -1;
+	memset(out, 0, sizeof(*out));
+	const char *tr = go_comm_transport_name(c);
+	snprintf(out->transport, sizeof(out->transport), "%s", tr ? tr : "none");
+	if (c->ring) {
+		const char *rdev = go_ring_rdma_dev_name(c->ring);
+		if (rdev && rdev[0]) snprintf(out->rdma_dev, sizeof(out->rdma_dev), "%s", rdev);
+		out->rdma_active = go_ring_rdma_is_active(c->ring);
+		out->ring_steps = (c->world_size > 1) ? (uint32_t)(2 * (c->world_size - 1)) : 0u;
+		out->ops_count = go_ring_ops_count(c->ring);
+		out->bytes_transferred = go_ring_bytes_transferred(c->ring);
+	} else {
+		out->rdma_active = 0;
+		out->ring_steps = 0;
+		out->ops_count = c->shm_ops;
+		out->bytes_transferred = c->shm_bytes;
+	}
+	return 0;
 }
 
 GO_API int go_comm_barrier(go_comm_t *c)
@@ -1679,21 +1631,7 @@ GO_API int go_comm_barrier(go_comm_t *c)
 		comm_barrier(c);
 		return 0;
 	}
-	uint32_t token = 0xB4121E12u;
-	if (c->rank == 0) {
-		for (int r = 1; r < c->world_size; r++) {
-			uint32_t rx = 0;
-			if (tcp_recv_all(c->peer_fds[(size_t)r], &rx, sizeof(rx)) != 0) return -1;
-		}
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_send_all(c->peer_fds[(size_t)r], &token, sizeof(token)) != 0) return -1;
-		}
-	} else {
-		if (tcp_send_all(c->peer_fds[0], &token, sizeof(token)) != 0) return -1;
-		uint32_t rx = 0;
-		if (tcp_recv_all(c->peer_fds[0], &rx, sizeof(rx)) != 0) return -1;
-	}
-	return 0;
+	return c->ring ? go_ring_barrier(c->ring) : -1;
 }
 
 GO_API int go_comm_allreduce_f32(go_comm_t *c, go_device_t *dev,
@@ -1723,24 +1661,17 @@ GO_API int go_comm_allreduce_f32(go_comm_t *c, go_device_t *dev,
 			for (size_t i = 0; i < count; i++) acc[i] += rp[i];
 		}
 		comm_barrier(c);
+		c->shm_ops++;
+		c->shm_bytes += bytes;
 		return go_memcpy_h2d(dev, dst_va, acc, bytes);
 	}
 
-	/* TCP / RoCE OOB star AllReduce */
+	if (!c->ring) return -1;
 	float *acc = c->tmp_reduce.data();
 	if (go_memcpy_d2h(dev, acc, src_va, bytes) != 0) return -1;
-	if (c->rank == 0) {
-		float *rx = (float *)c->tmp_buf.data();
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_recv_all(c->peer_fds[(size_t)r], rx, bytes) != 0) return -1;
-			for (size_t i = 0; i < count; i++) acc[i] += rx[i];
-		}
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_send_all(c->peer_fds[(size_t)r], acc, bytes) != 0) return -1;
-		}
-	} else {
-		if (tcp_send_all(c->peer_fds[0], acc, bytes) != 0) return -1;
-		if (tcp_recv_all(c->peer_fds[0], acc, bytes) != 0) return -1;
+	if (go_ring_allreduce_f32(c->ring, acc, count) != 0) {
+		set_last_error("go_ring_allreduce_f32 failed");
+		return -1;
 	}
 	return go_memcpy_h2d(dev, dst_va, acc, bytes);
 }
@@ -1775,26 +1706,17 @@ GO_API int go_comm_allreduce_bf16(go_comm_t *c, go_device_t *dev,
 		uint16_t *out = (uint16_t *)c->tmp_buf.data();
 		for (size_t i = 0; i < count; i++) out[i] = f32_to_bf16_host(acc[i]);
 		comm_barrier(c);
+		c->shm_ops++;
+		c->shm_bytes += bytes;
 		return go_memcpy_h2d(dev, dst_va, out, bytes);
 	}
 
+	if (!c->ring) return -1;
 	uint16_t *local_bf16 = (uint16_t *)c->tmp_buf.data();
 	if (go_memcpy_d2h(dev, local_bf16, src_va, bytes) != 0) return -1;
-	if (c->rank == 0) {
-		float *acc = c->tmp_reduce.data();
-		for (size_t i = 0; i < count; i++) acc[i] = bf16_to_f32_host(local_bf16[i]);
-		std::vector<uint16_t> rx(count);
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_recv_all(c->peer_fds[(size_t)r], rx.data(), bytes) != 0) return -1;
-			for (size_t i = 0; i < count; i++) acc[i] += bf16_to_f32_host(rx[i]);
-		}
-		for (size_t i = 0; i < count; i++) local_bf16[i] = f32_to_bf16_host(acc[i]);
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_send_all(c->peer_fds[(size_t)r], local_bf16, bytes) != 0) return -1;
-		}
-	} else {
-		if (tcp_send_all(c->peer_fds[0], local_bf16, bytes) != 0) return -1;
-		if (tcp_recv_all(c->peer_fds[0], local_bf16, bytes) != 0) return -1;
+	if (go_ring_allreduce_bf16(c->ring, local_bf16, count) != 0) {
+		set_last_error("go_ring_allreduce_bf16 failed");
+		return -1;
 	}
 	return go_memcpy_h2d(dev, dst_va, local_bf16, bytes);
 }
@@ -1825,26 +1747,18 @@ GO_API int go_comm_allgather(go_comm_t *c, go_device_t *dev,
 				return -1;
 		}
 		comm_barrier(c);
+		c->shm_ops++;
+		c->shm_bytes += bytes_per_rank * (size_t)c->world_size;
 		return 0;
 	}
 
+	if (!c->ring) return -1;
 	std::vector<uint8_t> all((size_t)c->world_size * bytes_per_rank);
-	if (go_memcpy_d2h(dev, all.data() + (size_t)c->rank * bytes_per_rank, src_va, bytes_per_rank) != 0)
+	uint8_t *src_host = c->tmp_buf.data();
+	if (go_memcpy_d2h(dev, src_host, src_va, bytes_per_rank) != 0) return -1;
+	if (go_ring_allgather(c->ring, all.data(), src_host, bytes_per_rank) != 0) {
+		set_last_error("go_ring_allgather failed");
 		return -1;
-	if (c->rank == 0) {
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_recv_all(c->peer_fds[(size_t)r], all.data() + (size_t)r * bytes_per_rank, bytes_per_rank) != 0)
-				return -1;
-		}
-		for (int r = 1; r < c->world_size; r++) {
-			if (tcp_send_all(c->peer_fds[(size_t)r], all.data(), all.size()) != 0)
-				return -1;
-		}
-	} else {
-		if (tcp_send_all(c->peer_fds[0], all.data() + (size_t)c->rank * bytes_per_rank, bytes_per_rank) != 0)
-			return -1;
-		if (tcp_recv_all(c->peer_fds[0], all.data(), all.size()) != 0)
-			return -1;
 	}
 	return go_memcpy_h2d(dev, dst_va, all.data(), all.size());
 }
@@ -1867,30 +1781,19 @@ GO_API int go_comm_broadcast(go_comm_t *c, go_device_t *dev,
 			if (go_memcpy_h2d(dev, va, c->slots, bytes) != 0) return -1;
 		}
 		comm_barrier(c);
+		c->shm_ops++;
+		c->shm_bytes += bytes;
 		return 0;
 	}
 
+	if (!c->ring) return -1;
 	uint8_t *buf = c->tmp_buf.data();
 	if (c->rank == root) {
 		if (go_memcpy_d2h(dev, buf, va, bytes) != 0) return -1;
 	}
-	if (root == 0) {
-		if (c->rank == 0) {
-			for (int r = 1; r < c->world_size; r++)
-				if (tcp_send_all(c->peer_fds[(size_t)r], buf, bytes) != 0) return -1;
-		} else {
-			if (tcp_recv_all(c->peer_fds[0], buf, bytes) != 0) return -1;
-		}
-	} else {
-		if (c->rank == root) {
-			if (tcp_send_all(c->peer_fds[0], buf, bytes) != 0) return -1;
-		} else if (c->rank == 0) {
-			if (tcp_recv_all(c->peer_fds[(size_t)root], buf, bytes) != 0) return -1;
-			for (int r = 1; r < c->world_size; r++)
-				if (r != root && tcp_send_all(c->peer_fds[(size_t)r], buf, bytes) != 0) return -1;
-		} else {
-			if (tcp_recv_all(c->peer_fds[0], buf, bytes) != 0) return -1;
-		}
+	if (go_ring_broadcast(c->ring, buf, bytes, root) != 0) {
+		set_last_error("go_ring_broadcast failed");
+		return -1;
 	}
 	if (c->rank != root) {
 		if (go_memcpy_h2d(dev, va, buf, bytes) != 0) return -1;
@@ -1901,10 +1804,10 @@ GO_API int go_comm_broadcast(go_comm_t *c, go_device_t *dev,
 GO_API void go_comm_destroy(go_comm_t *c)
 {
 	if (!c) return;
-	for (int pfd : c->peer_fds) {
-		if (pfd >= 0) close(pfd);
+	if (c->ring) {
+		go_ring_destroy(c->ring);
+		c->ring = nullptr;
 	}
-	if (c->listen_fd >= 0) close(c->listen_fd);
 	if (c->map_ptr && c->map_ptr != MAP_FAILED) munmap(c->map_ptr, c->total_bytes);
 	if (c->fd >= 0) close(c->fd);
 	if (c->rank == 0 && c->world_size > 1 && !c->shm_name.empty())

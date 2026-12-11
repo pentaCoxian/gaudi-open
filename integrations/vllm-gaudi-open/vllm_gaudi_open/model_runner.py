@@ -35,6 +35,7 @@ class _ReqState:
     sampling_params: Optional["SamplingParams"]
     rng: Optional[np.random.Generator] = None
     output_token_counts: Dict[int, int] = field(default_factory=dict)
+    last_hidden: Optional[np.ndarray] = None
 
 
 class _DummyGaudiModule(nn.Module):
@@ -252,6 +253,10 @@ class GaudiOpenModelRunner:
             sample_mask.append(st.num_computed_tokens >= st.num_prompt_tokens)
 
         logits = self.engine.execute_batch(batch_specs)
+        if self.engine.has_native_mtp and self.engine.last_raw_h is not None:
+            for i, req_id in enumerate(ordered_req_ids):
+                if i < self.engine.last_raw_h.shape[0]:
+                    self._reqs[req_id].last_hidden = self.engine.last_raw_h[i].copy()
 
         if scheduler_output.has_structured_output_requests:
             self._pending_req_ids = ordered_req_ids
@@ -265,7 +270,16 @@ class GaudiOpenModelRunner:
     # v0.2 MTP Multi-Token Speculative Verification (lossless k=1..4 in 1 .gplan CS)
     # ------------------------------------------------------------------
     def _draft_mtp_tokens(self, st: _ReqState, k: int) -> List[int]:
-        """Prompt-lookup / suffix n-gram drafter (returns up to k candidate tokens, zero extra forward cost)."""
+        """Draft up to k speculative tokens via Checkpoint-Native Gaudi2 MTP Head (when loaded) or prompt-lookup."""
+        if self.engine.has_native_mtp and st.last_hidden is not None and st.all_token_ids:
+            drafts, _ = self.engine.draft_mtp_native(
+                seed_token_id=st.all_token_ids[st.num_computed_tokens],
+                seed_hidden_f32=st.last_hidden,
+                start_pos=st.num_computed_tokens,
+                block_ids=st.block_ids,
+                k=k,
+            )
+            return drafts
         seq = st.all_token_ids
         n = len(seq)
         if n < 2:
@@ -336,6 +350,10 @@ class GaudiOpenModelRunner:
                         self.mtp_total_accepted += 1
                     else:
                         break
+            if self.engine.has_native_mtp and self.engine.last_raw_h is not None:
+                last_acc_row = row_off + len(accepted) - 1
+                if last_acc_row < self.engine.last_raw_h.shape[0]:
+                    st.last_hidden = self.engine.last_raw_h[last_acc_row].copy()
             row_off += n_toks
 
             # Advance num_computed_tokens by exact accepted count (rejected tail KV slots are overwritten next step)

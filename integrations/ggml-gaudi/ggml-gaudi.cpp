@@ -37,6 +37,7 @@ enum GaudiKernelId {
 	GK_SET_ROWS,
 	GK_GEMM_F32,
 	GK_DEQUANT_Q8_0,
+	GK_DEQUANT_Q8_0_4D,
 	GK_GEMV_Q8_0,
 	GK_DEQUANT_Q4_0,
 	GK_GEMV_Q4_0,
@@ -69,6 +70,7 @@ static const char * kKernelNames[GK_COUNT] = {
 	"go_set_rows",
 	"go_gemm_f32",
 	"go_dequant_q8_0",
+	"go_dequant_q8_0_4d",
 	"go_gemv_q8_0",
 	"go_dequant_q4_0",
 	"go_gemv_q4_0",
@@ -963,6 +965,149 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 		float m0 = powf(2.0f, -max_bias / (float)n_head_log2);
 		float m1 = powf(2.0f, -max_bias / (float)(2u * n_head_log2));
 
+		go_sig_t cur_dep = dep;
+		uint64_t k_bf_va = 0, v_bf_va = 0;
+
+		/* v0.3 Fast Path 1: Vectorized 24-TPC 4D Q8_0 -> BF16 KV dequantization (O(S) once, <50 us!)
+		 * Eliminates O(S^2) scalar Q8_0 inner-loop dequantization in prefill & GQA decode! */
+		if (s1->type == GGML_TYPE_Q8_0 && s2->type == GGML_TYPE_Q8_0 && (D % 32u == 0u) &&
+		    (T_q > 1u || n_q > n_kv)) {
+			size_t kv_bf_bytes = (size_t)D * kv_len * n_kv * B * 2u;
+			k_bf_va = go_scratch_alloc(dev, kv_bf_bytes, 256);
+			v_bf_va = go_scratch_alloc(dev, kv_bf_bytes, 256);
+			if (k_bf_va && v_bf_va) {
+				struct go_tpc_op dq;
+				memset(&dq, 0, sizeof(dq));
+				dq.tensors[0] = td_4d(s1);
+				dq.tensors[1] = td_4d_contig(k_bf_va, GO_DT_BF16, D, kv_len, n_kv, B);
+				dq.n_tensors = 2;
+				dq.srf[0] = D; dq.srf[1] = kv_len; dq.srf[2] = n_kv; dq.srf[3] = B;
+				dq.grid[0] = kv_len * n_kv * B; dq.grid[1] = 1;
+				cur_dep = go_emit_tpc(g, kva[GK_DEQUANT_Q8_0_4D], &dq,
+						      cur_dep.target ? &cur_dep : nullptr,
+						      cur_dep.target ? 1 : 0);
+
+				dq.tensors[0] = td_4d(s2);
+				dq.tensors[1] = td_4d_contig(v_bf_va, GO_DT_BF16, D, kv_len, n_kv, B);
+				cur_dep = go_emit_tpc(g, kva[GK_DEQUANT_Q8_0_4D], &dq, &cur_dep, 1);
+			} else {
+				k_bf_va = v_bf_va = 0;
+			}
+		}
+
+		/* v0.3 Fast Path 2: 4-DCORE MME-Tiled 48 MiB SRAM Prefill FlashAttention-2!
+		 * Handles BF16, F16, and vectorized-dequanted Q8_0 KV caches with optional F32/F16 mask! */
+		const bool can_mme_fa2 =
+			(B == 1u) && (T_q >= 32u) && (kv_len >= 32u) &&
+			(max_bias == 0.0f) && (softcap == 0.0f) &&
+			(D == 64u || D == 128u || D == 256u) &&
+			(n_kv > 0u) && (n_q % n_kv == 0u) &&
+			ggml_is_contiguous(node) &&
+			(s0->type == GGML_TYPE_F32) &&
+			(!mask || ((mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_F16) &&
+				   mask->ne[2] == 1 && mask->ne[3] == 1 && is_contig_dim0(mask))) &&
+			((k_bf_va && v_bf_va) ||
+			 (s1->type == GGML_TYPE_BF16 && s2->type == GGML_TYPE_BF16) ||
+			 (s1->type == GGML_TYPE_F16  && s2->type == GGML_TYPE_F16));
+
+		if (can_mme_fa2) {
+			uint64_t q_va = (uint64_t)(uintptr_t)s0->data;
+			int q_head_major = 1;
+			const bool q_is_hm = (s0->nb[0] == 4 &&
+					      s0->nb[1] == (size_t)D * 4 &&
+					      s0->nb[2] == (size_t)D * T_q * 4);
+			const bool q_is_tm = (s0->nb[0] == 4 &&
+					      s0->nb[2] == (size_t)D * 4 &&
+					      s0->nb[1] == (size_t)D * n_q * 4);
+			bool q_ok = true;
+			if (q_is_hm) {
+				q_head_major = 1;
+			} else if (q_is_tm) {
+				q_head_major = 0;
+			} else {
+				uint64_t q_tmp = go_scratch_alloc(dev, (size_t)D * T_q * n_q * 4u, 256);
+				if (q_tmp) {
+					struct go_tpc_op cpy_q;
+					memset(&cpy_q, 0, sizeof(cpy_q));
+					cpy_q.tensors[0] = td_4d(s0);
+					cpy_q.tensors[1] = td_4d_contig(q_tmp, GO_DT_FP32, D, T_q, n_q, 1);
+					cpy_q.n_tensors = 2;
+					cpy_q.srf[0] = D; cpy_q.srf[1] = T_q; cpy_q.srf[2] = n_q; cpy_q.srf[3] = 1;
+					cpy_q.srf[4] = 0; cpy_q.srf[5] = 0; cpy_q.srf[6] = 1;
+					cpy_q.grid[0] = T_q * n_q; cpy_q.grid[1] = 1;
+					cur_dep = go_emit_tpc(g, kva[GK_CPY_4D], &cpy_q,
+							      cur_dep.target ? &cur_dep : nullptr,
+							      cur_dep.target ? 1 : 0);
+					q_va = q_tmp;
+					q_head_major = 1;
+				} else {
+					q_ok = false;
+				}
+			}
+
+			if (q_ok && !k_bf_va) {
+				if (s1->type == GGML_TYPE_BF16 && s2->type == GGML_TYPE_BF16 &&
+				    ggml_is_contiguous(s1) && ggml_is_contiguous(s2)) {
+					k_bf_va = (uint64_t)(uintptr_t)s1->data;
+					v_bf_va = (uint64_t)(uintptr_t)s2->data;
+				} else {
+					size_t kv_bf_bytes = (size_t)D * kv_len * n_kv * 2u;
+					k_bf_va = go_scratch_alloc(dev, kv_bf_bytes, 256);
+					v_bf_va = go_scratch_alloc(dev, kv_bf_bytes, 256);
+					if (k_bf_va && v_bf_va) {
+						uint32_t sdt = (uint32_t)ggml_to_go_dt_code(s1->type);
+						struct go_tpc_op cpy_kv;
+						memset(&cpy_kv, 0, sizeof(cpy_kv));
+						cpy_kv.tensors[0] = td_4d(s1);
+						cpy_kv.tensors[1] = td_4d_contig(k_bf_va, GO_DT_BF16, D, kv_len, n_kv, 1);
+						cpy_kv.n_tensors = 2;
+						cpy_kv.srf[0] = D; cpy_kv.srf[1] = kv_len; cpy_kv.srf[2] = n_kv; cpy_kv.srf[3] = 1;
+						cpy_kv.srf[4] = sdt; cpy_kv.srf[5] = 1u; cpy_kv.srf[6] = 1u;
+						cpy_kv.grid[0] = kv_len * n_kv; cpy_kv.grid[1] = 1;
+						cur_dep = go_emit_tpc(g, kva[GK_CPY_4D], &cpy_kv,
+								      cur_dep.target ? &cur_dep : nullptr,
+								      cur_dep.target ? 1 : 0);
+
+						cpy_kv.tensors[0] = td_4d(s2);
+						cpy_kv.tensors[1] = td_4d_contig(v_bf_va, GO_DT_BF16, D, kv_len, n_kv, 1);
+						cur_dep = go_emit_tpc(g, kva[GK_CPY_4D], &cpy_kv, &cur_dep, 1);
+					} else {
+						k_bf_va = v_bf_va = 0;
+					}
+				}
+			}
+
+			if (q_ok && k_bf_va && v_bf_va) {
+				struct go_fa2_prefill_cfg fcfg;
+				memset(&fcfg, 0, sizeof(fcfg));
+				fcfg.q_len        = T_q;
+				fcfg.kv_len       = kv_len;
+				fcfg.start_pos    = 0;
+				fcfg.n_q_heads    = n_q;
+				fcfg.n_kv_heads   = n_kv;
+				fcfg.head_dim     = D;
+				fcfg.scale        = scale;
+				fcfg.causal       = false; /* explicit mask (or none) from ggml controls causality */
+				fcfg.is_paged     = false;
+				fcfg.q_va         = q_va;
+				fcfg.k_va         = k_bf_va;
+				fcfg.v_va         = v_bf_va;
+				fcfg.o_va         = (uint64_t)(uintptr_t)node->data;
+				fcfg.q_head_major = q_head_major;
+				fcfg.o_head_major = 0; /* ggml output is [D, n_q, T_q] token-major! */
+				if (mask) {
+					fcfg.mask_mode    = (mask->type == GGML_TYPE_F32) ? 1 : 2;
+					fcfg.mask_va      = (uint64_t)(uintptr_t)mask->data;
+					size_t meb        = ggml_elem_bytes(mask->type);
+					fcfg.mask_stride1 = (uint32_t)(mask->nb[1] / meb);
+				}
+				return go_emit_flash_attn_prefill_mme(
+					dev, g, &fcfg,
+					cur_dep.target ? &cur_dep : nullptr,
+					cur_dep.target ? 1 : 0, nullptr);
+			}
+		}
+
 		/* ggml result is permuted [D, n_q, T_q, B] -> map strides directly to [D, T_q, n_q, B]! */
 		struct go_tensor_desc out_td;
 		memset(&out_td, 0, sizeof(out_td));
@@ -978,8 +1123,8 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 		struct go_tpc_op op;
 		memset(&op, 0, sizeof(op));
 		op.tensors[0] = td_4d(s0);
-		op.tensors[1] = td_4d(s1);
-		op.tensors[2] = td_4d(s2);
+		op.tensors[1] = (k_bf_va && v_bf_va) ? td_4d_contig(k_bf_va, GO_DT_BF16, D, kv_len, n_kv, B) : td_4d(s1);
+		op.tensors[2] = (k_bf_va && v_bf_va) ? td_4d_contig(v_bf_va, GO_DT_BF16, D, kv_len, n_kv, B) : td_4d(s2);
 		op.tensors[3] = mask ? td_4d(mask) : td_4d(s0);
 		op.tensors[4] = td_4d(s0);
 		op.tensors[5] = out_td;
@@ -987,7 +1132,8 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 		op.srf[0] = D; op.srf[1] = T_q; op.srf[2] = kv_len;
 		op.srf[3] = n_q; op.srf[4] = n_kv; op.srf[5] = B;
 		op.srf[6] = 0u; /* mode 0: contiguous */
-		op.srf[7] = (s1->type == GGML_TYPE_Q8_0) ? 3u : (uint32_t)ggml_to_go_dt_code(s1->type);
+		op.srf[7] = (k_bf_va && v_bf_va) ? 1u
+			  : ((s1->type == GGML_TYPE_Q8_0) ? 3u : (uint32_t)ggml_to_go_dt_code(s1->type));
 		op.srf[8] = !mask ? 0u : (mask->type == GGML_TYPE_F32 ? 1u : 2u);
 		op.srf[9] = mask ? (uint32_t)mask->ne[2] : 1u;
 		op.srf[10] = mask ? (uint32_t)mask->ne[3] : 1u;
@@ -999,7 +1145,9 @@ static go_sig_t emit_node(ggml_gaudi_backend_ctx * ctx, struct ggml_tensor * nod
 		op.srf[16] = f32_bits(softcap);
 		op.grid[0] = T_q * n_q * B;
 		op.grid[1] = 1;
-		return go_emit_tpc(g, kva[GK_FLASH_ATTN_F32], &op, &dep, dep.target ? 1 : 0);
+		return go_emit_tpc(g, kva[GK_FLASH_ATTN_F32], &op,
+				   cur_dep.target ? &cur_dep : nullptr,
+				   cur_dep.target ? 1 : 0);
 	}
 
 	case GGML_OP_MUL_MAT: {

@@ -4,11 +4,11 @@
  * for MME-Tiled Prefill FlashAttention-2.
  *
  * mode == 0 (Pack Q tile):
- *   t0: q_hbm  FP32 [D, n_q, q_len]
+ *   t0: q_hbm  FP32 [D, n_q, q_len] (q_head_major=0) or [D, q_len, n_q] (q_head_major=1)
  *   t1: q_sram BF16 [D, gqa * B_q, n_kv]
  *   t2..t4: unused dummy
  *   grid: [n_q * B_q, 1]
- *   srf: D, B_q, gqa, q_tile_off, q_len, mode(=0), 0, 0, 0
+ *   srf: D, B_q, gqa, q_tile_off, q_len, mode(=0), q_head_major, 0, 0
  *
  * mode == 1 (Pack K & V tile):
  *   t0: k_src  BF16 [D, kv_len, n_kv] (is_paged=0) or [D, block_size, n_kv, num_blocks] (is_paged=1)
@@ -29,11 +29,12 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4,
 	const bfloat128 bzero = (bfloat128)0;
 
 	if (mode == 0) {
-		const int B_q        = tile_n;
-		const int gqa        = p2;
-		const int q_tile_off = p3;
-		const int q_len      = p4;
-		const int gqa_bq     = gqa * B_q;
+		const int B_q          = tile_n;
+		const int gqa          = p2;
+		const int q_tile_off   = p3;
+		const int q_len        = p4;
+		const int q_head_major = block_size;
+		const int gqa_bq       = gqa * B_q;
 
 		for (int r = start[0]; r < end[0]; ++r) {
 			const int h_kv   = go_idiv(r, gqa_bq);
@@ -42,12 +43,14 @@ void main(tensor t0, tensor t1, tensor t2, tensor t3, tensor t4,
 			const int qb     = rem - g * B_q;
 			const int h_q    = h_kv * gqa + g;
 			const int q_tok  = q_tile_off + qb;
+			const int d1     = q_head_major ? q_tok : h_q;
+			const int d2     = q_head_major ? h_q   : q_tok;
 
 			for (int c128 = 0; c128 < n128; ++c128) {
 				const int col = c128 << 7;
 				if (q_tok < q_len) {
-					const float64 v0 = v_f32_ld_tnsr_b((int5){col,      h_q, q_tok, 0, 0}, t0);
-					const float64 v1 = v_f32_ld_tnsr_b((int5){col + 64, h_q, q_tok, 0, 0}, t0);
+					const float64 v0 = v_f32_ld_tnsr_b((int5){col,      d1, d2, 0, 0}, t0);
+					const float64 v1 = v_f32_ld_tnsr_b((int5){col + 64, d1, d2, 0, 0}, t0);
 					const float128 eo = go_lin128_to_eo(v0, v1);
 					v_bf16_st_tnsr((int5){col, rem, h_kv, 0, 0}, t1, v_convert_f32_to_bf16_all_b(eo));
 				} else {

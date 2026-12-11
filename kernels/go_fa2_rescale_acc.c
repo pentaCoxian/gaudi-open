@@ -6,12 +6,12 @@
  *   t1: o_acc     FP32 [D, M_tot]        (inout, SRAM)
  *   t2: alpha_vec FP32 [M_tot]           (in,  SRAM)
  *   t3: l_vec     FP32 [M_tot]           (in,  SRAM)
- *   t4: o_hbm     FP32 [D, n_q, q_len]   (out, HBM, written when is_last != 0)
+ *   t4: o_hbm     FP32 [D, n_q, q_len] (o_head_major=0) or [D, q_len, n_q] (o_head_major=1)
  *
  * Index space: [M_tot, 1] where M_tot = n_q * B_q.
  */
 void main(tensor pv_tile, tensor o_acc, tensor alpha_vec, tensor l_vec, tensor o_hbm,
-	  int D, int B_q, int gqa, int q_tile_off, int q_len, int is_first, int is_last)
+	  int D, int B_q, int gqa, int q_tile_off, int q_len, int is_first, int is_last, int o_head_major)
 {
 	const int5 start = get_index_space_offset();
 	const int5 end   = start + get_index_space_size();
@@ -50,7 +50,9 @@ void main(tensor pv_tile, tensor o_acc, tensor alpha_vec, tensor l_vec, tensor o
 				acc = v_f32_mac_b(prev, valpha, pv);
 			}
 			if (is_last) {
-				v_f32_st_tnsr((int5){col, h_q, q_tok, 0, 0}, o_hbm, acc * vinv_l);
+				const int d1 = o_head_major ? q_tok : h_q;
+				const int d2 = o_head_major ? h_q   : q_tok;
+				v_f32_st_tnsr((int5){col, d1, d2, 0, 0}, o_hbm, acc * vinv_l);
 			} else {
 				v_f32_st_tnsr((int5){col, r, 0, 0, 0}, o_acc, acc);
 			}

@@ -16,6 +16,7 @@ import types
 import torch
 
 from . import _C  # noqa: F401  (registers PrivateUse1 allocator, guard, and ATen kernels)
+from .compiler import gaudi_open_compiler_backend, get_compile_count, register_dynamo_backend
 
 _REGISTERED = False
 
@@ -55,6 +56,7 @@ def _register_backend() -> None:
         )
     except RuntimeError:
         pass
+    register_dynamo_backend()
     _REGISTERED = True
 
 

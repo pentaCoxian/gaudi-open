@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Silicon verification suite for experimental PyTorch PrivateUse1 (torch.gaudi_open) backend."""
+"""Silicon verification suite for PyTorch PrivateUse1 (torch.gaudi_open) v0.3 backend."""
+import copy
+import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -90,12 +92,116 @@ def main() -> None:
     max_d = (ref_out - got_out).abs().max().item()
     assert cos > 0.9995, f"SwiGLUBlock cos={cos}"
 
+    print(f"[PASS] 4. nn.Module SwiGLUBlock on torch.gaudi_open (cos={cos:.6f}, max_diff={max_d:.4f})")
+
+    # 5. Native scaled_dot_product_attention (4-DCORE MME + 48 MiB SRAM FA2: Causal + GQA + Mask!)
+    torch.manual_seed(11)
+    B, n_q, n_kv, S, D = 2, 8, 2, 128, 64
+    q_c = torch.randn(B, n_q, S, D, dtype=torch.bfloat16)
+    k_c = torch.randn(B, n_kv, S, D, dtype=torch.bfloat16)
+    v_c = torch.randn(B, n_kv, S, D, dtype=torch.bfloat16)
+    with torch.no_grad():
+        sdpa_ref_causal = F.scaled_dot_product_attention(q_c.float(), k_c.float(), v_c.float(), is_causal=True, enable_gqa=True)
+        sdpa_go_causal = F.scaled_dot_product_attention(
+            q_c.to("gaudi_open"), k_c.to("gaudi_open"), v_c.to("gaudi_open"),
+            is_causal=True, enable_gqa=True,
+        ).cpu().float()
+        cos_sdpa = F.cosine_similarity(sdpa_ref_causal.flatten(), sdpa_go_causal.flatten(), dim=0).item()
+        assert cos_sdpa > 0.999, f"Causal GQA SDPA cos={cos_sdpa}"
+
+        # Non-causal with explicit additive FP32 mask
+        mask_c = torch.triu(torch.full((S, S), -1e9, dtype=torch.float32), diagonal=1)
+        sdpa_ref_mask = F.scaled_dot_product_attention(q_c.float(), k_c.float(), v_c.float(), attn_mask=mask_c, enable_gqa=True)
+        sdpa_go_mask = F.scaled_dot_product_attention(
+            q_c.to("gaudi_open"), k_c.to("gaudi_open"), v_c.to("gaudi_open"),
+            attn_mask=mask_c.to("gaudi_open"), enable_gqa=True,
+        ).cpu().float()
+        cos_sdpa_m = F.cosine_similarity(sdpa_ref_mask.flatten(), sdpa_go_mask.flatten(), dim=0).item()
+        assert cos_sdpa_m > 0.999, f"Masked GQA SDPA cos={cos_sdpa_m}"
+    st5 = torch_gaudi_open._C.get_stats()
+    assert st5["sdpa_calls"] >= 2, f"SDPA did not route natively: {st5}"
+    print(f"[PASS] 5. Native MME-FA2 scaled_dot_product_attention (causal_gqa_cos={cos_sdpa:.6f}, masked_gqa_cos={cos_sdpa_m:.6f}, sdpa_calls={st5['sdpa_calls']})")
+
+    # 6. Full Autograd Training Loop on Gaudi2 HBM (forward + loss.backward() + SGD step!)
+    torch.manual_seed(19)
+    class TrainMLP(nn.Module):
+        def __init__(self, d=128, h=256):
+            super().__init__()
+            self.fc1 = nn.Linear(d, h, bias=False)
+            self.fc2 = nn.Linear(h, d, bias=False)
+
+        def forward(self, x):
+            return self.fc2(F.silu(self.fc1(x)))
+
+    m_cpu = TrainMLP(128, 256).float()
+    m_go = copy.deepcopy(m_cpu).to("gaudi_open")
+    tx_cpu = torch.randn(32, 128, dtype=torch.float32)
+    ty_cpu = torch.randn(32, 128, dtype=torch.float32)
+    tx_go = tx_cpu.to("gaudi_open")
+    ty_go = ty_cpu.to("gaudi_open")
+
+    # Step 1: exact gradient parity vs CPU
+    loss_cpu = F.mse_loss(m_cpu(tx_cpu), ty_cpu)
+    loss_cpu.backward()
+    loss_go = F.mse_loss(m_go(tx_go), ty_go)
+    loss_go.backward()
+    g1_err = (m_go.fc1.weight.grad.cpu() - m_cpu.fc1.weight.grad).abs().max().item()
+    g2_err = (m_go.fc2.weight.grad.cpu() - m_cpu.fc2.weight.grad).abs().max().item()
+    assert g1_err < 1e-3 and g2_err < 1e-3, f"Grad mismatch: g1={g1_err}, g2={g2_err}"
+
+    # Step 2: 20 SGD+momentum steps driving loss down on Gaudi2 HBM
+    opt = torch.optim.SGD(m_go.parameters(), lr=2.0, momentum=0.9)
+    loss_start = float(loss_go.item())
+    opt.step()
+    for _ in range(19):
+        opt.zero_grad()
+        l = F.mse_loss(m_go(tx_go), ty_go)
+        l.backward()
+        opt.step()
+    loss_end = float(F.mse_loss(m_go(tx_go), ty_go).item())
+    assert loss_end < loss_start * 0.5, f"Training loss did not decrease: {loss_start} -> {loss_end}"
+    print(f"[PASS] 6. Full Autograd + SGD Training on Gaudi2 HBM (grad_err={max(g1_err, g2_err):.6f}, loss {loss_start:.4f} -> {loss_end:.4f})")
+
+    # 7. torch.compile(model, backend="gaudi_open") -> Single Persistent .gplan Execution!
+    torch.manual_seed(23)
+    blk2_cpu = SwiGLUBlock(256, 512).to(torch.bfloat16)
+    blk2_eager = copy.deepcopy(blk2_cpu).to("gaudi_open")
+    blk2_comp = torch.compile(copy.deepcopy(blk2_cpu).to("gaudi_open"), backend="gaudi_open")
+    x_comp_cpu = torch.randn(64, 256, dtype=torch.bfloat16)
+    x_comp_go = x_comp_cpu.to("gaudi_open")
+
+    with torch.no_grad():
+        ref_comp = blk2_cpu(x_comp_cpu).float()
+        # Warmup (triggers FX capture + single persistent .gplan compile)
+        out_comp = blk2_comp(x_comp_go).cpu().float()
+        cos_comp = F.cosine_similarity(ref_comp.flatten(), out_comp.flatten(), dim=0).item()
+        assert cos_comp > 0.9995, f"torch.compile cos={cos_comp}"
+        assert torch_gaudi_open.get_compile_count() >= 1, "No .gplan was compiled by torch.compile!"
+
+        # Benchmark eager vs compiled single-CS .gplan over 20 iterations
+        iters = 20
+        _ = blk2_eager(x_comp_go)
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            _ = blk2_eager(x_comp_go)
+        eager_ms = (time.perf_counter() - t0) * 1e3 / iters
+
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            _ = blk2_comp(x_comp_go)
+        comp_ms = (time.perf_counter() - t0) * 1e3 / iters
+
     stats = torch_gaudi_open._C.get_stats()
-    assert stats["mme_calls"] >= 5 and stats["tpc_calls"] >= 10
+    assert stats["plan_execs"] >= iters + 1, f"Compiled .gplan not executed: {stats}"
     clean, bad = torch.gaudi_open.audit_zero_synapse()
     assert clean, f"Forbidden closed libs loaded: {bad}"
-    print(f"[PASS] 4. nn.Module SwiGLUBlock on torch.gaudi_open (cos={cos:.6f}, max_diff={max_d:.4f} | mme={stats['mme_calls']}, tpc={stats['tpc_calls']}, pdma={stats['pdma_calls']}, 0 SynapseAI libs!)")
-    print("=== ALL torch.gaudi_open PRIVATEUSE1 TESTS PASSED! ===")
+    print(
+        f"[PASS] 7. torch.compile(backend='gaudi_open') Single-CS .gplan "
+        f"(cos={cos_comp:.6f}, eager={eager_ms:.2f}ms vs compiled={comp_ms:.2f}ms [{eager_ms/comp_ms:.2f}x faster!], "
+        f"plans={torch_gaudi_open.get_compile_count()}, plan_execs={stats['plan_execs']})"
+    )
+    print(f"[STATS] mme={stats['mme_calls']}, tpc={stats['tpc_calls']}, pdma={stats['pdma_calls']}, sdpa={stats['sdpa_calls']}, plan_execs={stats['plan_execs']} | 0 SynapseAI libs!")
+    print("=== ALL 7/7 torch.gaudi_open v0.3 PRIVATEUSE1 TESTS PASSED! ===")
 
 
 if __name__ == "__main__":

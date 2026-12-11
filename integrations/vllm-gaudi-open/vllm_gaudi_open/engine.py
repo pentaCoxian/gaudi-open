@@ -65,11 +65,23 @@ class LayerWeights:
     gu_w_sc_va: int
     down_w_va: int
     down_w_sc_va: int
-    # v0.2 Device-Side Sparse MoE contiguous 3D tensors
+    # v0.2/v0.3 Device-Side Sparse MoE contiguous 3D tensors (BF16 or FP8_143)
     is_moe_layer: bool = False
     router_w_va: int = 0
     experts_gu_3d_va: int = 0
     experts_down_3d_va: int = 0
+    experts_gu_sc_va: int = 0
+    experts_down_sc_va: int = 0
+
+
+@dataclass
+class MtpWeights:
+    enorm_va: int
+    hnorm_va: int
+    eh_proj_va: int
+    head_norm_va: int
+    lm_head_va: int
+    layer: LayerWeights
 
 
 @dataclass
@@ -101,6 +113,8 @@ class _GoVllmLayer(ctypes.Structure):
         ("router_w_va", ctypes.c_uint64),
         ("experts_gu_3d_va", ctypes.c_uint64),
         ("experts_down_3d_va", ctypes.c_uint64),
+        ("experts_gu_sc_va", ctypes.c_uint64),
+        ("experts_down_sc_va", ctypes.c_uint64),
     ]
 
 
@@ -118,6 +132,7 @@ class _GoVllmKernels(ctypes.Structure):
         ("flash_attn_f32", ctypes.c_uint64),
         ("moe_topk_softmax", ctypes.c_uint64),
         ("moe_routed_gemv_bf16", ctypes.c_uint64),
+        ("moe_routed_gemv_fp8", ctypes.c_uint64),
         ("moe_combine_f32", ctypes.c_uint64),
     ]
 
@@ -183,6 +198,22 @@ class _GoVllmState(ctypes.Structure):
         ("moe_mid_va", ctypes.c_uint64),
         ("moe_mid_bf16_va", ctypes.c_uint64),
         ("moe_down_va", ctypes.c_uint64),
+        ("last_raw_h_va", ctypes.c_uint64),
+    ]
+
+
+class _GoVllmMtp(ctypes.Structure):
+    _fields_ = [
+        ("enorm_va", ctypes.c_uint64),
+        ("hnorm_va", ctypes.c_uint64),
+        ("eh_proj_va", ctypes.c_uint64),
+        ("head_norm_va", ctypes.c_uint64),
+        ("lm_head_va", ctypes.c_uint64),
+        ("mtp_tok_va", ctypes.c_uint64),
+        ("mtp_emb_va", ctypes.c_uint64),
+        ("mtp_concat_va", ctypes.c_uint64),
+        ("mtp_h_va", ctypes.c_uint64),
+        ("layer", _GoVllmLayer),
     ]
 
 
@@ -214,6 +245,16 @@ def _load_fast_c_lib():
         ctypes.POINTER(ctypes.c_double),
     ]
     lib.go_vllm_execute_step_v2.restype = ctypes.c_int
+
+    lib.go_vllm_run_mtp_draft_step.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_GoVllmState),
+        ctypes.POINTER(_GoVllmKernels),
+        ctypes.POINTER(_GoVllmMtp),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.go_vllm_run_mtp_draft_step.restype = ctypes.c_int
     return lib
 
 
@@ -354,6 +395,19 @@ class GaudiOpenTransformerEngine:
         self.moe_mid_bf16_va: int = 0
         self.moe_down_va: int = 0
 
+        # v0.3 Checkpoint-Native MTP Draft Head state
+        self.mtp_weights: Optional[MtpWeights] = None
+        self.has_native_mtp: bool = False
+        self.last_raw_h_va: int = 0
+        self.last_raw_h: Optional[np.ndarray] = None
+        self.mtp_k_pool_va: int = 0
+        self.mtp_v_pool_va: int = 0
+        self.mtp_tok_va: int = 0
+        self.mtp_emb_va: int = 0
+        self.mtp_concat_va: int = 0
+        self.mtp_h_va: int = 0
+        self._c_mtp: Optional[_GoVllmMtp] = None
+
         self.load_sec: float = 0.0
         self.last_exec_us: float = 0.0
         self._c_state: Optional[_GoVllmState] = None
@@ -383,6 +437,19 @@ class GaudiOpenTransformerEngine:
         wf = t.to(torch.float32)
         sc = wf.abs().amax(dim=1).clamp(min=1e-8) / 240.0
         wq = (wf / sc[:, None]).clamp(-240.0, 240.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+        w_va = self.dev.malloc(wq.numel(), 256)
+        self.dev.h2d_ptr(w_va, wq.data_ptr(), wq.numel())
+        self.weights_bytes += wq.numel()
+        sc_va = self._upload_f32(sc)
+        return w_va, sc_va
+
+    def _upload_linear_3d(self, t: torch.Tensor) -> Tuple[int, int]:
+        """Upload 3D MoE expert weights [E, N_out, K_in] as BF16 or per-row FP8_143 + FP32 scales [E, N_out]."""
+        if not self.use_fp8:
+            return self._upload_bf16(t), 0
+        wf = t.to(torch.float32)
+        sc = wf.abs().amax(dim=2).clamp(min=1e-8) / 240.0  # [E, N_out]
+        wq = (wf / sc[:, :, None]).clamp(-240.0, 240.0).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
         w_va = self.dev.malloc(wq.numel(), 256)
         self.dev.h2d_ptr(w_va, wq.data_ptr(), wq.numel())
         self.weights_bytes += wq.numel()
@@ -509,9 +576,9 @@ class GaudiOpenTransformerEngine:
                         assert eg is not None and eu is not None and ed is not None
                         gu_list.append(torch.cat([eg, eu], dim=0))
                         dn_list.append(ed)
-                    # Contiguous 3D [E, 2*I_moe, H] and [E, H, I_moe] for TPC 3D dynamic indexing!
-                    experts_gu_3d_va = self._upload_bf16(torch.stack(gu_list, dim=0))
-                    experts_down_3d_va = self._upload_bf16(torch.stack(dn_list, dim=0))
+                    # Contiguous 3D [E, 2*I_moe, H] and [E, H, I_moe] in BF16 or FP8_143 for TPC 3D dynamic indexing!
+                    experts_gu_3d_va, experts_gu_sc_va = self._upload_linear_3d(torch.stack(gu_list, dim=0))
+                    experts_down_3d_va, experts_down_sc_va = self._upload_linear_3d(torch.stack(dn_list, dim=0))
                     self.layers.append(
                         LayerWeights(
                             in_norm_va=in_norm, post_norm_va=post_norm,
@@ -523,12 +590,139 @@ class GaudiOpenTransformerEngine:
                             router_w_va=router_w_va,
                             experts_gu_3d_va=experts_gu_3d_va,
                             experts_down_3d_va=experts_down_3d_va,
+                            experts_gu_sc_va=experts_gu_sc_va,
+                            experts_down_sc_va=experts_down_sc_va,
                         )
                     )
+
+            # v0.3 Auto-detect & load Checkpoint-Native MTP Draft Head (DeepSeek-V3 / Qwen3 / Qwen4 mtp.*)
+            self._load_native_mtp_weights(get_t, q_row0, q_row1, kv_row0, kv_row1, i_row0, i_row1)
         finally:
             handles.clear()
 
         self.load_sec = time.perf_counter() - t0
+
+    def _load_native_mtp_weights(
+        self,
+        get_t,
+        q_row0: int,
+        q_row1: int,
+        kv_row0: int,
+        kv_row1: int,
+        i_row0: int,
+        i_row1: int,
+    ) -> None:
+        eh_w = get_t("mtp.eh_proj.weight")
+        if eh_w is None:
+            fc_e = get_t("mtp.fc_embedding.weight")
+            fc_h = get_t("mtp.fc_hidden.weight")
+            if fc_e is not None and fc_h is not None:
+                eh_w = torch.cat([fc_e, fc_h], dim=1)
+        if eh_w is None:
+            return
+
+        p = "mtp.layers.0"
+        in_norm_t = get_t(f"{p}.input_layernorm.weight")
+        post_norm_t = get_t(f"{p}.post_attention_layernorm.weight")
+        qw = get_t(f"{p}.self_attn.q_proj.weight")
+        kw = get_t(f"{p}.self_attn.k_proj.weight")
+        vw = get_t(f"{p}.self_attn.v_proj.weight")
+        ow = get_t(f"{p}.self_attn.o_proj.weight")
+        if in_norm_t is None or post_norm_t is None or qw is None or kw is None or vw is None or ow is None:
+            return
+
+        enorm_t = get_t("mtp.enorm.weight")
+        if enorm_t is None:
+            enorm_t = get_t("mtp.pre_fc_norm_embedding.weight")
+        hnorm_t = get_t("mtp.hnorm.weight")
+        if hnorm_t is None:
+            hnorm_t = get_t("mtp.pre_fc_norm_hidden.weight")
+
+        enorm_va = self._upload_f32(enorm_t) if enorm_t is not None else 0
+        hnorm_va = self._upload_f32(hnorm_t) if hnorm_t is not None else 0
+        eh_proj_va = self._upload_bf16(eh_w)
+
+        head_norm_t = get_t("mtp.shared_head.norm.weight")
+        if head_norm_t is None:
+            head_norm_t = get_t("mtp.norm.weight")
+        head_norm_va = self._upload_f32(head_norm_t) if head_norm_t is not None else self.final_norm_va
+
+        mtp_lm_t = get_t("mtp.shared_head.head.weight")
+        mtp_lm_va = self._upload_bf16(mtp_lm_t) if mtp_lm_t is not None else self.lm_head_va
+
+        in_norm = self._upload_f32(in_norm_t)
+        post_norm = self._upload_f32(post_norm_t)
+        qkv_w_va, qkv_w_sc_va = self._upload_linear(
+            torch.cat([qw[q_row0:q_row1, :], kw[kv_row0:kv_row1, :], vw[kv_row0:kv_row1, :]], dim=0)
+        )
+        qb = get_t(f"{p}.self_attn.q_proj.bias")
+        kb = get_t(f"{p}.self_attn.k_proj.bias")
+        vb = get_t(f"{p}.self_attn.v_proj.bias")
+        if qb is not None and kb is not None and vb is not None:
+            qkv_b_va = self._upload_f32(
+                torch.cat([qb[q_row0:q_row1], kb[kv_row0:kv_row1], vb[kv_row0:kv_row1]], dim=0)
+            )
+        else:
+            qkv_b_va = 0
+        qn = get_t(f"{p}.self_attn.q_norm.weight")
+        kn = get_t(f"{p}.self_attn.k_norm.weight")
+        q_norm_va = self._upload_f32(qn) if qn is not None else 0
+        k_norm_va = self._upload_f32(kn) if kn is not None else 0
+        o_w_va, o_w_sc_va = self._upload_linear(ow[:, q_row0:q_row1])
+
+        gw = get_t(f"{p}.mlp.gate_proj.weight")
+        uw = get_t(f"{p}.mlp.up_proj.weight")
+        dw = get_t(f"{p}.mlp.down_proj.weight")
+        if gw is not None and uw is not None and dw is not None:
+            gu_w_va, gu_w_sc_va = self._upload_linear(
+                torch.cat([gw[i_row0:i_row1, :], uw[i_row0:i_row1, :]], dim=0)
+            )
+            down_w_va, down_w_sc_va = self._upload_linear(dw[:, i_row0:i_row1])
+            mtp_layer = LayerWeights(
+                in_norm_va=in_norm, post_norm_va=post_norm,
+                qkv_w_va=qkv_w_va, qkv_w_sc_va=qkv_w_sc_va, qkv_b_va=qkv_b_va,
+                q_norm_va=q_norm_va, k_norm_va=k_norm_va,
+                o_w_va=o_w_va, o_w_sc_va=o_w_sc_va,
+                gu_w_va=gu_w_va, gu_w_sc_va=gu_w_sc_va,
+                down_w_va=down_w_va, down_w_sc_va=down_w_sc_va,
+            )
+        else:
+            rw = get_t(f"{p}.mlp.gate.weight")
+            if rw is None:
+                return
+            router_w_va = self._upload_bf16(rw)
+            gu_list, dn_list = [], []
+            for e in range(self.cfg.num_experts):
+                eg = get_t(f"{p}.mlp.experts.{e}.gate_proj.weight")
+                eu = get_t(f"{p}.mlp.experts.{e}.up_proj.weight")
+                ed = get_t(f"{p}.mlp.experts.{e}.down_proj.weight")
+                if eg is None or eu is None or ed is None:
+                    return
+                gu_list.append(torch.cat([eg, eu], dim=0))
+                dn_list.append(ed)
+            egu_va, egu_sc = self._upload_linear_3d(torch.stack(gu_list, dim=0))
+            edn_va, edn_sc = self._upload_linear_3d(torch.stack(dn_list, dim=0))
+            mtp_layer = LayerWeights(
+                in_norm_va=in_norm, post_norm_va=post_norm,
+                qkv_w_va=qkv_w_va, qkv_w_sc_va=qkv_w_sc_va, qkv_b_va=qkv_b_va,
+                q_norm_va=q_norm_va, k_norm_va=k_norm_va,
+                o_w_va=o_w_va, o_w_sc_va=o_w_sc_va,
+                gu_w_va=0, gu_w_sc_va=0, down_w_va=0, down_w_sc_va=0,
+                is_moe_layer=True,
+                router_w_va=router_w_va,
+                experts_gu_3d_va=egu_va, experts_down_3d_va=edn_va,
+                experts_gu_sc_va=egu_sc, experts_down_sc_va=edn_sc,
+            )
+
+        self.mtp_weights = MtpWeights(
+            enorm_va=enorm_va,
+            hnorm_va=hnorm_va,
+            eh_proj_va=eh_proj_va,
+            head_norm_va=head_norm_va,
+            lm_head_va=mtp_lm_va,
+            layer=mtp_layer,
+        )
+        self.has_native_mtp = True
 
     def allocate_paged_buffers(
         self,
@@ -572,7 +766,7 @@ class GaudiOpenTransformerEngine:
 
         self.h_va = self.dev.malloc(T * c.hidden_size * 4, 256)
         self.h_norm_va = self.dev.malloc(T * c.hidden_size * 4, 256)
-        self.h_act_va = self.dev.malloc(T * max(c.hidden_size, q_dim, inter) * 2, 256)
+        self.h_act_va = self.dev.malloc(T * max(2 * c.hidden_size, q_dim, inter) * 2, 256)
         self.act_sc_va = self.dev.malloc(T * 4, 256)
         self.qkv_va = self.dev.malloc(T * n_qkv * 4, 256)
         self.q_va = self.dev.malloc(T * q_dim * 4, 256)
@@ -596,6 +790,16 @@ class GaudiOpenTransformerEngine:
             self.moe_mid_va = self.dev.malloc(T * K * I_moe * 4, 256)
             self.moe_mid_bf16_va = self.dev.malloc(T * K * I_moe * 2, 256)
             self.moe_down_va = self.dev.malloc(T * K * c.hidden_size * 4, 256)
+
+        if self.has_native_mtp and self.mtp_weights is not None:
+            self.last_raw_h_va = self.dev.malloc(self.max_logit_rows * c.hidden_size * 4, 256)
+            self.mtp_k_pool_va = self.dev.malloc(pool_layer_bytes, 256)
+            self.mtp_v_pool_va = self.dev.malloc(pool_layer_bytes, 256)
+            self.mtp_tok_va = self.dev.malloc(64, 256)
+            self.mtp_emb_va = self.dev.malloc(c.hidden_size * 4, 256)
+            self.mtp_concat_va = self.dev.malloc(2 * c.hidden_size * 4, 256)
+            self.mtp_h_va = self.dev.malloc(c.hidden_size * 4, 256)
+            self.kv_cache_bytes += 2 * pool_layer_bytes
 
         assert _FAST_C_LIB is not None, "libgaudi_open_vllm.so missing — run build_ext.sh"
         self._c_state = _GoVllmState(
@@ -649,6 +853,7 @@ class GaudiOpenTransformerEngine:
             moe_mid_va=self.moe_mid_va,
             moe_mid_bf16_va=self.moe_mid_bf16_va,
             moe_down_va=self.moe_down_va,
+            last_raw_h_va=self.last_raw_h_va,
         )
         kd = self.dev.kernels
         self._c_kernels = _GoVllmKernels(
@@ -664,6 +869,7 @@ class GaudiOpenTransformerEngine:
             flash_attn_f32=kd["go_flash_attn_f32"],
             moe_topk_softmax=kd["go_moe_topk_softmax"],
             moe_routed_gemv_bf16=kd["go_moe_routed_gemv_bf16"],
+            moe_routed_gemv_fp8=kd["go_moe_routed_gemv_fp8"],
             moe_combine_f32=kd["go_moe_combine_f32"],
         )
         arr_t = _GoVllmLayer * c.num_hidden_layers
@@ -690,10 +896,50 @@ class GaudiOpenTransformerEngine:
                     router_w_va=lw.router_w_va,
                     experts_gu_3d_va=lw.experts_gu_3d_va,
                     experts_down_3d_va=lw.experts_down_3d_va,
+                    experts_gu_sc_va=lw.experts_gu_sc_va,
+                    experts_down_sc_va=lw.experts_down_sc_va,
                 )
                 for i, lw in enumerate(self.layers)
             ]
         )
+        if self.has_native_mtp and self.mtp_weights is not None:
+            mw = self.mtp_weights
+            ml = mw.layer
+            self._c_mtp = _GoVllmMtp(
+                enorm_va=mw.enorm_va,
+                hnorm_va=mw.hnorm_va,
+                eh_proj_va=mw.eh_proj_va,
+                head_norm_va=mw.head_norm_va,
+                lm_head_va=mw.lm_head_va,
+                mtp_tok_va=self.mtp_tok_va,
+                mtp_emb_va=self.mtp_emb_va,
+                mtp_concat_va=self.mtp_concat_va,
+                mtp_h_va=self.mtp_h_va,
+                layer=_GoVllmLayer(
+                    in_norm_va=ml.in_norm_va,
+                    post_norm_va=ml.post_norm_va,
+                    qkv_w_va=ml.qkv_w_va,
+                    qkv_w_sc_va=ml.qkv_w_sc_va,
+                    qkv_b_va=ml.qkv_b_va,
+                    q_norm_va=ml.q_norm_va,
+                    k_norm_va=ml.k_norm_va,
+                    o_w_va=ml.o_w_va,
+                    o_w_sc_va=ml.o_w_sc_va,
+                    gu_w_va=ml.gu_w_va,
+                    gu_w_sc_va=ml.gu_w_sc_va,
+                    down_w_va=ml.down_w_va,
+                    down_w_sc_va=ml.down_w_sc_va,
+                    k_pool_va=self.mtp_k_pool_va,
+                    v_pool_va=self.mtp_v_pool_va,
+                    is_moe_layer=1 if ml.is_moe_layer else 0,
+                    pad0=0,
+                    router_w_va=ml.router_w_va,
+                    experts_gu_3d_va=ml.experts_gu_3d_va,
+                    experts_down_3d_va=ml.experts_down_3d_va,
+                    experts_gu_sc_va=ml.experts_gu_sc_va,
+                    experts_down_sc_va=ml.experts_down_sc_va,
+                ),
+            )
 
     def _get_or_compile_decode_plan(self, T_bucket: int) -> Optional[int]:
         if not self.use_gplan_cache or self.tp_comm or _FAST_C_LIB is None or self._c_state is None:
@@ -778,6 +1024,10 @@ class GaudiOpenTransformerEngine:
                 self.last_exec_us = self.dev.plan_exec(plan)
                 logits = np.empty((n_logits, self.cfg.vocab_size), dtype=np.float32)
                 self.dev.d2h(self.logits_va, logits)
+                if self.last_raw_h_va:
+                    raw_h = np.empty((n_logits, self.cfg.hidden_size), dtype=np.float32)
+                    self.dev.d2h(self.last_raw_h_va, raw_h)
+                    self.last_raw_h = raw_h
                 return logits
 
         hw_us = ctypes.c_double(0.0)
@@ -799,4 +1049,60 @@ class GaudiOpenTransformerEngine:
         self.last_exec_us = float(hw_us.value)
         logits = np.empty((n_logits, self.cfg.vocab_size), dtype=np.float32)
         self.dev.d2h(self.logits_va, logits)
+        if self.last_raw_h_va:
+            raw_h = np.empty((n_logits, self.cfg.hidden_size), dtype=np.float32)
+            self.dev.d2h(self.last_raw_h_va, raw_h)
+            self.last_raw_h = raw_h
         return logits
+
+    def draft_mtp_native(
+        self,
+        seed_token_id: int,
+        seed_hidden_f32: np.ndarray,
+        start_pos: int,
+        block_ids: Sequence[int],
+        k: int,
+    ) -> Tuple[List[int], np.ndarray]:
+        """Run k chained Checkpoint-Native MTP draft steps directly on Gaudi2 (1 HL_IOCTL_CS per step)."""
+        assert self.has_native_mtp and self._c_mtp is not None and self._c_state is not None
+        assert _FAST_C_LIB is not None
+        bs = self.block_size
+        bsh = self.block_shift
+        bmask = bs - 1
+
+        bt = np.zeros((1, self.max_blocks_per_seq), dtype=np.int32)
+        for bi in range(min(len(block_ids), self.max_blocks_per_seq)):
+            bt[0, bi] = int(block_ids[bi])
+        self.dev.h2d(self.block_tables_va, bt)
+        self.dev.h2d(self.mtp_h_va, np.ascontiguousarray(seed_hidden_f32, dtype=np.float32).reshape(1, -1))
+
+        cur_tok = int(seed_token_id)
+        drafts: List[int] = []
+        all_logits = np.empty((k, self.cfg.vocab_size), dtype=np.float32)
+        row_logits = np.empty((1, self.cfg.vocab_size), dtype=np.float32)
+
+        for step in range(k):
+            pos = int(start_pos + step)
+            phys_blk = int(block_ids[pos >> bsh])
+            slot_id = (phys_blk << bsh) | (pos & bmask)
+            self.dev.h2d(self.mtp_tok_va, np.asarray([cur_tok], dtype=np.int32))
+            self.dev.h2d(self.pos_va, np.asarray([pos], dtype=np.int32))
+            self.dev.h2d(self.slot_mapping_va, np.asarray([slot_id], dtype=np.int32))
+            self.dev.h2d(self.attn_meta_va, np.asarray([[pos], [0]], dtype=np.int32))
+
+            hw_us = ctypes.c_double(0.0)
+            rc = _FAST_C_LIB.go_vllm_run_mtp_draft_step(
+                self.dev.handle,
+                self.graph,
+                ctypes.byref(self._c_state),
+                ctypes.byref(self._c_kernels),
+                ctypes.byref(self._c_mtp),
+                ctypes.byref(hw_us),
+            )
+            if rc != 0:
+                raise RuntimeError(f"go_vllm_run_mtp_draft_step failed (rc={rc})")
+            self.dev.d2h(self.logits_va, row_logits)
+            all_logits[step] = row_logits[0]
+            cur_tok = int(np.argmax(row_logits[0]))
+            drafts.append(cur_tok)
+        return drafts, all_logits

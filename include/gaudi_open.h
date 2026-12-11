@@ -19,7 +19,7 @@ extern "C" {
 #define GO_API __attribute__((visibility("default")))
 
 #define GO_VERSION_MAJOR 0u
-#define GO_VERSION_MINOR 2u
+#define GO_VERSION_MINOR 3u
 #define GO_VERSION_PATCH 0u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
@@ -241,6 +241,16 @@ struct go_fa2_prefill_cfg {
 	/* Optional tile overrides (0 = auto-selected to fit cleanly in 48 MiB SRAM) */
 	uint32_t tile_q;
 	uint32_t tile_kv;
+
+	/* v0.3 extensions (zero-initialized defaults remain 100% v0.2 compatible!):
+	 *   q_head_major: 0 = [D, n_q, q_len] (vLLM), 1 = [D, q_len, n_q] (ggml / PyTorch SDPA)
+	 *   o_head_major: 0 = [D, n_q, q_len] (vLLM / ggml permuted out), 1 = [D, q_len, n_q] (PyTorch SDPA)
+	 *   mask_mode:    0 = built-in causal/none, 1 = explicit FP32 [kv_len, q_len] mask, 2 = FP16 mask */
+	int      q_head_major;
+	int      o_head_major;
+	int      mask_mode;
+	uint64_t mask_va;
+	uint32_t mask_stride1; /* 0 -> kv_len */
 };
 
 /* Emit MME-tiled FlashAttention-2 into `g`, using 48 MiB on-chip SRAM for Q/K/V/S/P/O tiles.
@@ -289,9 +299,19 @@ struct go_comm_cfg {
 	int                    roce_port;   /* 1..24 for hbl_N (0 = auto first active port) */
 };
 
+struct go_comm_stats {
+	char     transport[32];
+	char     rdma_dev[32];
+	int      rdma_active;
+	uint32_t ring_steps;
+	uint64_t ops_count;
+	uint64_t bytes_transferred;
+};
+
 GO_API go_comm_t  *go_comm_create_shm(const char *group_name, int rank, int world_size, size_t max_bytes);
 GO_API go_comm_t  *go_comm_create_ex(const struct go_comm_cfg *cfg);
 GO_API const char *go_comm_transport_name(const go_comm_t *comm);
+GO_API int         go_comm_get_stats(const go_comm_t *comm, struct go_comm_stats *out);
 GO_API int         go_comm_barrier(go_comm_t *comm);
 GO_API int         go_comm_allreduce_f32(go_comm_t *comm, go_device_t *dev,
 				       uint64_t dst_va, uint64_t src_va, size_t count);

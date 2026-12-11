@@ -31,12 +31,14 @@ struct go_vllm_layer {
 	uint64_t down_w_sc_va;
 	uint64_t k_pool_va;
 	uint64_t v_pool_va;
-	/* v0.2 Device-Side Sparse MoE fields */
+	/* v0.2/v0.3 Device-Side Sparse MoE fields (BF16 or FP8_143) */
 	int32_t  is_moe_layer;
 	int32_t  pad0;
 	uint64_t router_w_va;        /* BF16 [H, E] */
-	uint64_t experts_gu_3d_va;   /* BF16 [H, 2*I_moe, E] contiguous */
-	uint64_t experts_down_3d_va; /* BF16 [I_moe, H, E] contiguous */
+	uint64_t experts_gu_3d_va;   /* BF16 or FP8_143 [H, 2*I_moe, E] contiguous */
+	uint64_t experts_down_3d_va; /* BF16 or FP8_143 [I_moe, H, E] contiguous */
+	uint64_t experts_gu_sc_va;   /* FP32 [2*I_moe, E] (non-zero => FP8_143 Sparse MoE!) */
+	uint64_t experts_down_sc_va; /* FP32 [H, E] */
 };
 
 struct go_vllm_kernels {
@@ -52,6 +54,7 @@ struct go_vllm_kernels {
 	uint64_t flash_attn_f32;
 	uint64_t moe_topk_softmax;
 	uint64_t moe_routed_gemv_bf16;
+	uint64_t moe_routed_gemv_fp8;
 	uint64_t moe_combine_f32;
 };
 
@@ -117,6 +120,22 @@ struct go_vllm_state {
 	uint64_t moe_mid_va;         /* FP32  [I_moe, K, T] */
 	uint64_t moe_mid_bf16_va;    /* BF16  [I_moe, K, T] */
 	uint64_t moe_down_va;        /* FP32  [H, K, T] */
+
+	/* v0.3 Checkpoint-Native MTP pre-norm hidden capture */
+	uint64_t last_raw_h_va;      /* FP32  [H, max_logit_rows] (0 => disabled) */
+};
+
+struct go_vllm_mtp {
+	uint64_t enorm_va;        /* FP32 [H] (0 => skip RMSNorm on embed) */
+	uint64_t hnorm_va;        /* FP32 [H] (0 => skip RMSNorm on hidden) */
+	uint64_t eh_proj_va;      /* BF16 [2*H, H] (cat([embed_proj, hidden_proj], dim=1)) */
+	uint64_t head_norm_va;    /* FP32 [H] */
+	uint64_t lm_head_va;      /* BF16 [H, V] */
+	uint64_t mtp_tok_va;      /* INT32 [1] */
+	uint64_t mtp_emb_va;      /* FP32 [H] */
+	uint64_t mtp_concat_va;   /* FP32 [2*H] */
+	uint64_t mtp_h_va;        /* FP32 [H] (in/out rolling pre-norm hidden state) */
+	struct go_vllm_layer layer;
 };
 
 static inline uint32_t f32_bits(float v)
@@ -472,18 +491,34 @@ static go_sig_t emit_layer_mlp(
 		tkop.grid[0] = (uint32_t)T; tkop.grid[1] = 1;
 		sig = emit_tpc1(g, k->moe_topk_softmax, &tkop, sig);
 
-		/* 4. Sparse-routed BF16 Gate/Up GEMV (O(K) bandwidth!) */
-		struct go_tpc_op gu_op;
-		memset(&gu_op, 0, sizeof(gu_op));
-		gu_op.tensors[0] = mk_td(st->h_act_va,          GO_DT_BF16,  H, 	  (uint32_t)T, 1, 1, 0, 0, 0, 0);
-		gu_op.tensors[1] = mk_td(lw->experts_gu_3d_va,  GO_DT_BF16,  H, 2u * I_moe, E, 1, 0, 0, 0, 0);
-		gu_op.tensors[2] = mk_td(st->topk_ids_va,       GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
-		gu_op.tensors[3] = mk_td(st->moe_gu_va,         GO_DT_FP32,  2u * I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
-		gu_op.n_tensors = 4;
-		gu_op.srf[0] = H; gu_op.srf[1] = 2u * I_moe; gu_op.srf[2] = K_top; gu_op.srf[3] = 0u;
-		gu_op.grid[0] = (2u * I_moe + 63u) >> 6;
-		gu_op.grid[1] = TK;
-		sig = emit_tpc1(g, k->moe_routed_gemv_bf16, &gu_op, sig);
+		/* 4. Sparse-routed Gate/Up GEMV (FP8_143 1-byte/wt OR BF16 2-byte/wt, O(K) BW!) */
+		const int use_moe_fp8 = (lw->experts_gu_sc_va != 0 && lw->experts_down_sc_va != 0 && k->moe_routed_gemv_fp8 != 0);
+		if (use_moe_fp8) {
+			struct go_tpc_op gu_op;
+			memset(&gu_op, 0, sizeof(gu_op));
+			gu_op.tensors[0] = mk_td(st->h_norm_va,         GO_DT_FP32,  H,          (uint32_t)T, 1, 1, 0, 0, 0, 0);
+			gu_op.tensors[1] = mk_td(lw->experts_gu_3d_va,  GO_DT_UINT8, H, 2u * I_moe, E, 1, 0, 0, 0, 0);
+			gu_op.tensors[2] = mk_td(lw->experts_gu_sc_va,  GO_DT_FP32,  2u * I_moe, E, 1, 1, 0, 0, 0, 0);
+			gu_op.tensors[3] = mk_td(st->topk_ids_va,       GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+			gu_op.tensors[4] = mk_td(st->moe_gu_va,         GO_DT_FP32,  2u * I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+			gu_op.n_tensors = 5;
+			gu_op.srf[0] = H; gu_op.srf[1] = 2u * I_moe; gu_op.srf[2] = K_top; gu_op.srf[3] = 0u;
+			gu_op.grid[0] = (2u * I_moe + 63u) >> 6;
+			gu_op.grid[1] = TK;
+			sig = emit_tpc1(g, k->moe_routed_gemv_fp8, &gu_op, sig);
+		} else {
+			struct go_tpc_op gu_op;
+			memset(&gu_op, 0, sizeof(gu_op));
+			gu_op.tensors[0] = mk_td(st->h_act_va,          GO_DT_BF16,  H,          (uint32_t)T, 1, 1, 0, 0, 0, 0);
+			gu_op.tensors[1] = mk_td(lw->experts_gu_3d_va,  GO_DT_BF16,  H, 2u * I_moe, E, 1, 0, 0, 0, 0);
+			gu_op.tensors[2] = mk_td(st->topk_ids_va,       GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+			gu_op.tensors[3] = mk_td(st->moe_gu_va,         GO_DT_FP32,  2u * I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+			gu_op.n_tensors = 4;
+			gu_op.srf[0] = H; gu_op.srf[1] = 2u * I_moe; gu_op.srf[2] = K_top; gu_op.srf[3] = 0u;
+			gu_op.grid[0] = (2u * I_moe + 63u) >> 6;
+			gu_op.grid[1] = TK;
+			sig = emit_tpc1(g, k->moe_routed_gemv_bf16, &gu_op, sig);
+		}
 
 		/* 5. SwiGLU across all T * K active expert slots */
 		struct go_tpc_op glu;
@@ -495,19 +530,34 @@ static go_sig_t emit_layer_mlp(
 		glu.grid[0] = TK; glu.grid[1] = 1;
 		sig = emit_tpc1(g, k->unary_f32, &glu, sig);
 
-		/* 6. Cast moe_mid -> BF16 + Sparse-routed BF16 Down GEMV */
-		sig = emit_cast_bf16(g, k, st->moe_mid_va, st->moe_mid_bf16_va, I_moe, TK, sig);
-		struct go_tpc_op dn_op;
-		memset(&dn_op, 0, sizeof(dn_op));
-		dn_op.tensors[0] = mk_td(st->moe_mid_bf16_va,     GO_DT_BF16,  I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
-		dn_op.tensors[1] = mk_td(lw->experts_down_3d_va,  GO_DT_BF16,  I_moe, H, E, 1, 0, 0, 0, 0);
-		dn_op.tensors[2] = mk_td(st->topk_ids_va,         GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
-		dn_op.tensors[3] = mk_td(st->moe_down_va,         GO_DT_FP32,  H, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
-		dn_op.n_tensors = 4;
-		dn_op.srf[0] = I_moe; dn_op.srf[1] = H; dn_op.srf[2] = K_top; dn_op.srf[3] = 1u;
-		dn_op.grid[0] = (H + 63u) >> 6;
-		dn_op.grid[1] = TK;
-		sig = emit_tpc1(g, k->moe_routed_gemv_bf16, &dn_op, sig);
+		/* 6. Sparse-routed Down GEMV (FP8_143 direct FP32 input OR BF16) */
+		if (use_moe_fp8) {
+			struct go_tpc_op dn_op;
+			memset(&dn_op, 0, sizeof(dn_op));
+			dn_op.tensors[0] = mk_td(st->moe_mid_va,          GO_DT_FP32,  I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+			dn_op.tensors[1] = mk_td(lw->experts_down_3d_va,  GO_DT_UINT8, I_moe, H, E, 1, 0, 0, 0, 0);
+			dn_op.tensors[2] = mk_td(lw->experts_down_sc_va,  GO_DT_FP32,  H, E, 1, 1, 0, 0, 0, 0);
+			dn_op.tensors[3] = mk_td(st->topk_ids_va,         GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+			dn_op.tensors[4] = mk_td(st->moe_down_va,         GO_DT_FP32,  H, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+			dn_op.n_tensors = 5;
+			dn_op.srf[0] = I_moe; dn_op.srf[1] = H; dn_op.srf[2] = K_top; dn_op.srf[3] = 1u;
+			dn_op.grid[0] = (H + 63u) >> 6;
+			dn_op.grid[1] = TK;
+			sig = emit_tpc1(g, k->moe_routed_gemv_fp8, &dn_op, sig);
+		} else {
+			sig = emit_cast_bf16(g, k, st->moe_mid_va, st->moe_mid_bf16_va, I_moe, TK, sig);
+			struct go_tpc_op dn_op;
+			memset(&dn_op, 0, sizeof(dn_op));
+			dn_op.tensors[0] = mk_td(st->moe_mid_bf16_va,     GO_DT_BF16,  I_moe, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+			dn_op.tensors[1] = mk_td(lw->experts_down_3d_va,  GO_DT_BF16,  I_moe, H, E, 1, 0, 0, 0, 0);
+			dn_op.tensors[2] = mk_td(st->topk_ids_va,         GO_DT_INT32, K_top, (uint32_t)T, 1, 1, 0, 0, 0, 0);
+			dn_op.tensors[3] = mk_td(st->moe_down_va,         GO_DT_FP32,  H, K_top, (uint32_t)T, 1, 0, 0, 0, 0);
+			dn_op.n_tensors = 4;
+			dn_op.srf[0] = I_moe; dn_op.srf[1] = H; dn_op.srf[2] = K_top; dn_op.srf[3] = 1u;
+			dn_op.grid[0] = (H + 63u) >> 6;
+			dn_op.grid[1] = TK;
+			sig = emit_tpc1(g, k->moe_routed_gemv_bf16, &dn_op, sig);
+		}
 
 		/* 7. Device-side Fused Weighted Combine + Residual Add into h_va */
 		struct go_tpc_op cmb;
@@ -553,9 +603,21 @@ static go_sig_t emit_final_lm_head(
 {
 	const uint32_t H = (uint32_t)st->hidden_size;
 	if (T == n_logits) {
+		if (st->last_raw_h_va) {
+			sig = emit_cpy4d(g, k,
+					 mk_td(st->h_va,          GO_DT_FP32, H, (uint32_t)n_logits, 1, 1, 0, 0, 0, 0),
+					 mk_td(st->last_raw_h_va, GO_DT_FP32, H, (uint32_t)n_logits, 1, 1, 0, 0, 0, 0),
+					 H, (uint32_t)n_logits, 1, 1, sig);
+		}
 		sig = emit_rms_mul(g, k, st->h_va, st->final_norm_va, st->last_h_va, H, (uint32_t)n_logits, st->rms_norm_eps, sig);
 	} else {
 		sig = emit_get_rows(g, k, st->h_va, st->last_idx_va, st->last_h_va, H, (uint32_t)T, (uint32_t)n_logits, 0u, sig);
+		if (st->last_raw_h_va) {
+			sig = emit_cpy4d(g, k,
+					 mk_td(st->last_h_va,     GO_DT_FP32, H, (uint32_t)n_logits, 1, 1, 0, 0, 0, 0),
+					 mk_td(st->last_raw_h_va, GO_DT_FP32, H, (uint32_t)n_logits, 1, 1, 0, 0, 0, 0),
+					 H, (uint32_t)n_logits, 1, 1, sig);
+		}
 		sig = emit_rms_mul(g, k, st->last_h_va, st->final_norm_va, st->last_h_va, H, (uint32_t)n_logits, st->rms_norm_eps, sig);
 	}
 	sig = emit_cast_bf16(g, k, st->last_h_va, st->h_act_va, H, (uint32_t)n_logits, sig);
@@ -665,4 +727,90 @@ int go_vllm_execute_step(
 	double *hw_us_out)
 {
 	return go_vllm_execute_step_v2(dev, g, st, k, layers, NULL, B, T, B, NULL, hw_us_out);
+}
+
+/* v0.3 Checkpoint-Native MTP Draft Step (1 single HL_IOCTL_CS on Gaudi2!):
+ *   1. embed(mtp_tok_va) -> mtp_emb_va
+ *   2. enorm(mtp_emb_va) || hnorm(mtp_h_va) -> mtp_concat_va [2*H]
+ *   3. eh_proj(mtp_concat_va) -> st->h_va [H]
+ *   4. Full MTP Transformer layer (Attention + Paged KV + Dense/MoE MLP)
+ *   5. Save updated pre-norm h_va -> mtp_h_va (for chained k=2,3 draft steps)
+ *   6. head_norm(h_va) -> lm_head -> st->logits_va [V]
+ */
+int go_vllm_run_mtp_draft_step(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_vllm_state *st,
+	const struct go_vllm_kernels *k,
+	const struct go_vllm_mtp *mtp,
+	double *hw_us_out)
+{
+	const uint32_t H = (uint32_t)st->hidden_size;
+	go_scratch_reset(dev);
+	go_graph_reset(g);
+	go_sig_t sig = { 0, 0 };
+
+	/* 1. Token embedding lookup -> mtp_emb_va */
+	sig = emit_get_rows(g, k, st->embed_va, mtp->mtp_tok_va, mtp->mtp_emb_va,
+			    H, (uint32_t)st->vocab_size, 1u, 1u, sig);
+
+	/* 2. enorm(emb) -> mtp_concat_va[0..H-1], hnorm(h_prev) -> mtp_concat_va[H..2H-1] */
+	if (mtp->enorm_va) {
+		sig = emit_rms_mul(g, k, mtp->mtp_emb_va, mtp->enorm_va, mtp->mtp_concat_va,
+				   H, 1u, st->rms_norm_eps, sig);
+	} else {
+		sig = emit_cpy4d(g, k,
+				 mk_td(mtp->mtp_emb_va,    GO_DT_FP32, H, 1, 1, 1, 0, 0, 0, 0),
+				 mk_td(mtp->mtp_concat_va, GO_DT_FP32, H, 1, 1, 1, 0, 0, 0, 0),
+				 H, 1, 1, 1, sig);
+	}
+	uint64_t concat_hi_va = mtp->mtp_concat_va + (uint64_t)H * 4ull;
+	if (mtp->hnorm_va) {
+		sig = emit_rms_mul(g, k, mtp->mtp_h_va, mtp->hnorm_va, concat_hi_va,
+				   H, 1u, st->rms_norm_eps, sig);
+	} else {
+		sig = emit_cpy4d(g, k,
+				 mk_td(mtp->mtp_h_va,  GO_DT_FP32, H, 1, 1, 1, 0, 0, 0, 0),
+				 mk_td(concat_hi_va,   GO_DT_FP32, H, 1, 1, 1, 0, 0, 0, 0),
+				 H, 1, 1, 1, sig);
+	}
+
+	/* 3. eh_proj: [1, 2*H] @ [H, 2*H]^T -> st->h_va [1, H] */
+	sig = emit_cast_bf16(g, k, mtp->mtp_concat_va, st->h_act_va, 2u * H, 1u, sig);
+	struct go_gemm_cfg eh;
+	memset(&eh, 0, sizeof(eh));
+	eh.M = 1u; eh.N = H; eh.K = 2u * H; eh.batch = 1u;
+	eh.dt_in = GO_DT_BF16; eh.dt_out = GO_DT_FP32;
+	eh.trans_a = false; eh.trans_b = true;
+	eh.base_a = st->h_act_va; eh.base_b = mtp->eh_proj_va; eh.base_c = st->h_va;
+	eh.split_k = 1;
+	sig = go_emit_mme(g, &eh, &sig, 1);
+
+	/* 4. Full MTP Transformer layer (T=1, paged KV in mtp->layer.{k,v}_pool_va) */
+	sig = emit_layer_attn(NULL, g, st, k, &mtp->layer, NULL, 1, 1, sig, NULL);
+	sig = emit_binop(g, k, st->h_va, st->o_out_va, st->h_va, H, 1u, H, 1u, 0u, sig);
+	sig = emit_layer_mlp(g, st, k, &mtp->layer, 1, 1, sig);
+
+	/* 5. Save pre-norm hidden state back to mtp->mtp_h_va for chained draft steps */
+	sig = emit_cpy4d(g, k,
+			 mk_td(st->h_va,      GO_DT_FP32, H, 1, 1, 1, 0, 0, 0, 0),
+			 mk_td(mtp->mtp_h_va, GO_DT_FP32, H, 1, 1, 1, 0, 0, 0, 0),
+			 H, 1, 1, 1, sig);
+
+	/* 6. Shared head RMSNorm + LM Head MME -> st->logits_va [V] */
+	uint64_t hnorm_va = mtp->head_norm_va ? mtp->head_norm_va : st->final_norm_va;
+	uint64_t lm_va    = mtp->lm_head_va   ? mtp->lm_head_va   : st->lm_head_va;
+	sig = emit_rms_mul(g, k, st->h_va, hnorm_va, st->last_h_va, H, 1u, st->rms_norm_eps, sig);
+	sig = emit_cast_bf16(g, k, st->last_h_va, st->h_act_va, H, 1u, sig);
+	struct go_gemm_cfg lm;
+	memset(&lm, 0, sizeof(lm));
+	lm.M = 1u; lm.N = (uint32_t)st->vocab_size; lm.K = H; lm.batch = 1u;
+	lm.dt_in = GO_DT_BF16; lm.dt_out = GO_DT_FP32;
+	lm.trans_a = false; lm.trans_b = true;
+	lm.base_a = st->h_act_va; lm.base_b = lm_va; lm.base_c = st->logits_va;
+	lm.split_k = 1;
+	sig = go_emit_mme(g, &lm, &sig, 1);
+
+	if (!sig.target || go_graph_error(g) != 0) return -1;
+	return go_graph_run_once(dev, g, &sig, 1, 60, hw_us_out);
 }
