@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Dict
 
 
 class constexpr:
@@ -11,6 +12,17 @@ class constexpr:
 
     def __init__(self, value: Any = None):
         self.value = value
+
+
+@dataclass
+class Config:
+    """Triton-compatible autotuning configuration for `@triton_tpc.autotune`."""
+
+    kwargs: Dict[str, Any] = field(default_factory=dict)
+    num_warps: int = 4
+    num_stages: int = 2
+    num_tpcs: int = 24
+    mme_geom: str = "auto"
 
 
 float32 = "f32"
@@ -35,9 +47,15 @@ def _stub(name: str):
 program_id = _stub("program_id")
 num_programs = _stub("num_programs")
 arange = _stub("arange")
+range = _stub("range")
+zeros = _stub("zeros")
+full = _stub("full")
 load = _stub("load")
 store = _stub("store")
 where = _stub("where")
+dot = _stub("dot")
+trans = _stub("trans")
+softmax = _stub("softmax")
 exp = _stub("exp")
 log = _stub("log")
 sqrt = _stub("sqrt")

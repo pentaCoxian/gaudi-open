@@ -121,6 +121,43 @@ int q4_engine_mtp_step(q4_engine_t *eng,
 		       int32_t *out_next_drafts,
 		       double *step_us_out);
 
+/* ============================================================================
+ * Multimodal Vision Embedding Prefill & Logits Extraction API (v0.7.0)
+ * ============================================================================ */
+
+/* Gather exact [N, 2048] BF16 text token embeddings directly from Gaudi2 HBM embed_tokens. */
+int q4_engine_get_embed_rows(q4_engine_t *eng,
+			     const int64_t *token_ids,
+			     int N,
+			     uint16_t *out_bf16);
+
+/* Run full-silicon 40L prefill (Chunked WY-GDN + MME FA2 + LPT Grouped MME MoE) directly from
+ * pre-merged multimodal BF16 embeddings [B * L, 2048] (e.g. text + Qwen4VisionEncoder image/video).
+ * ple_tokens [B * L] supplies token IDs for Layer-1 PLE n-gram hashing (use pad/placeholder for vision slots). */
+int q4_engine_prefill_embeds(q4_engine_t *eng,
+			     int B, int L,
+			     const uint16_t *embeds_bf16,
+			     const int64_t *ple_tokens,
+			     const int32_t *seq_ids,
+			     int32_t *out_next_tokens,
+			     double *prefill_us_out);
+
+/* Same multimodal embedding prefill + MTP k=1..3 drafter initialization (209+ tok/s multimodal decode!). */
+int q4_engine_prefill_embeds_mtp(q4_engine_t *eng,
+				 int B, int L, int spec_k,
+				 const uint16_t *embeds_bf16,
+				 const int64_t *ple_tokens,
+				 const int32_t *seq_ids,
+				 int32_t *out_next_tokens,
+				 int32_t *out_draft_tokens,
+				 double *prefill_us_out);
+
+/* Read back final [B, 248320] FP32 logits from the most recent prefill or decode step (with exact
+ * FP8 lm_head de-scaling when use_fp8_head is enabled) for full vLLM sampling / logprobs. */
+int q4_engine_get_last_logits_f32(q4_engine_t *eng,
+				  int B,
+				  float *out_f32);
+
 #ifdef __cplusplus
 }
 #endif

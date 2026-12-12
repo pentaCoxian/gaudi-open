@@ -19,8 +19,8 @@ extern "C" {
 #define GO_API __attribute__((visibility("default")))
 
 #define GO_VERSION_MAJOR 0u
-#define GO_VERSION_MINOR 6u
-#define GO_VERSION_PATCH 1u
+#define GO_VERSION_MINOR 7u
+#define GO_VERSION_PATCH 0u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
 typedef struct go_device go_device_t;
@@ -487,6 +487,30 @@ struct go_roce_info {
 };
 
 GO_API int go_get_roce_info(go_device_t *dev, struct go_roce_info *out);
+
+struct go_roce_verbs_info {
+	char     dev_name[32];        /* e.g. "hbl_0" */
+	char     transport[32];       /* e.g. "roce-gpudirect-striped", "roce-rdma-striped", "roce-fallback-tcp-ring" */
+	uint32_t num_ports;           /* total RDMA ports (24 on Gaudi2 HL-225) */
+	uint32_t active_ports;        /* ports currently in ACTIVE state */
+	uint32_t striped_ports;       /* number of RC-QP port pairs striped in parallel (1..24) */
+	uint32_t qp_count;            /* total RC QPs allocated (2 * striped_ports) */
+	uint32_t aggregate_gbps;      /* active_ports * link_speed_gbps (e.g. 2400 Gbps) */
+	int      verbs_opened;        /* 1 if libibverbs.so.1 opened hbl_N + PD + CQ cleanly */
+	int      qp_init_ok;          /* 1 if RC QP creation + RESET->INIT transition succeeded */
+	int      routable_gid;        /* 1 if at least one active port has a routable RoCEv2 GID */
+	int      rdma_active;         /* 1 if RC QPs are in RTS state (live ibv_post_send active) */
+	int      dmabuf_mr_active;    /* 1 if HBM DMA-BUF MR registered via ibv_reg_dmabuf_mr */
+	int      gpudirect_zero_copy; /* 1 if zero-copy HBM-to-HBM IBV_WR_RDMA_WRITE_WITH_IMM is active */
+	uint64_t rdma_posts;          /* total ibv_post_send WRs issued */
+	uint64_t zero_copy_bytes;     /* total zero-copy HBM bytes transferred directly via RDMA */
+};
+
+/* Probe live libibverbs.so.1 Verbs stack on Gaudi2 hbl_N (open_device -> alloc_pd -> create_cq
+ * -> RC create_qp + modify_qp(INIT) -> HBM go_export_dmabuf_fd + ibv_reg_dmabuf_mr). */
+GO_API int go_roce_probe_verbs(go_device_t *dev, struct go_roce_verbs_info *out);
+/* Query live multi-port RoCE Verbs / GPUDirect zero-copy status of a communicator. */
+GO_API int go_comm_get_roce_info(const go_comm_t *comm, struct go_roce_verbs_info *out);
 
 enum go_comm_transport {
 	GO_COMM_AUTO = 0, /* SHM for local ranks, RoCE if active RDMA links exist, else TCP */

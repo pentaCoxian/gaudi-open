@@ -2,6 +2,36 @@
 
 All notable changes to `gaudi-open` are documented in this file.
 
+## [0.7.0] - 2026-12-12
+
+Major feature release completing all 4 Gaudi2 `v0.7.0` roadmap deliverables (Gaudi3 HL-325 explicitly out of scope) across `libgaudi_open.so` (ABI `0x000700`, **50 embedded pure-ALU TPC kernels**), `torch-gaudi-open` (**18 / 18** silicon tests PASS), and `vllm-gaudi-open` (**39 pure-ALU `lookup=0` hybrid TPC kernels**, **7 / 7** real-weights multimodal & hybrid `.gplan` silicon tests PASS) — 100% free of SynapseAI and closed Intel user-mode libraries.
+
+### Added
+- **Triton-to-TPC `tl.dot` (4-DCORE MME Lowering), `for`-Loop Tiling & `@triton_tpc.autotune` (`integrations/torch-gaudi-open/torch_gaudi_open/triton_tpc/`)**:
+  - Added `for k in tl.range(...)` / `range(...)` loop tiling with mutable loop-carried accumulators (`tl.zeros`, `tl.full`, `+=`, proper block-scoped variable lifetimes) and comparison/mask ops (`<, <=, >, >=, ==`, `&`) in `language.py`, `ir.py` (`scf.for`), and `compiler.py`.
+  - Added `_HybridMMEPipelineCompiler` lowering `tl.dot` (2D GEMM + 3D/4D BMM on 4-DCORE MME), `tl.trans`, causal/scaled `tl.softmax` (`lookup=0`), and fused elementwise/SwiGLU TPC stages into **1 single persistent `.gplan`** (`inspect_mlir()` emits `mme.dot_batched` / `mme.dot` + `tpc.softmax_stage`).
+  - Added `@triton_tpc.autotune(configs, key, warmup, rep)` (`Autotuner` + `triton_tpc.Config`) benchmarking candidate tile configurations directly on Gaudi2 HL-225 silicon and caching the fastest config per key.
+  - **Silicon-verified on Intel Gaudi2 HL-225 (`test_torch_gaudi_open.py` Test 17, `lookup=0`)**:
+    - `for`-loop tiled K-sum: **`err = 0.0e+00`** (bit-exact).
+    - `for`-loop tiled online-softmax (`N=256`, `BLOCK_K=64`): **`err = 7.5e-09`**.
+    - Python-authored Triton FlashAttention-2 (`tl.dot` + causal `tl.softmax` + `tl.dot` in 1 `.gplan`): **`cos = 0.999999`** (`132.1 us`).
+    - Python-authored Triton Fused SwiGLU-MLP (3× `tl.dot` + SiLU*Up in 1 `.gplan`): **`cos = 0.999995`** (`40.8 us`).
+    - `@triton_tpc.autotune` (3 `BLOCK_K` configs): selected `{'BLOCK_K': 256}` at **`27.9 us`**.
+- **Zero-Copy Multi-Node RoCE Verbs GPUDirect `ibv_post_send` Data Path (`include/gaudi_open.h`, `src/go_rdma.{h,cpp}`, `src/gaudi_open.cpp`)**:
+  - Bumped C ABI to **`0x000700`** (`0.7.0`) and added `struct go_roce_verbs_info`, `go_roce_probe_verbs(dev, out)`, and `go_comm_get_roce_info(comm, out)`.
+  - Added open-source `rdma-core` `libibverbshl.so.1` + `libhbl.so.1` (`hbldv_open_device` sharing the active `/dev/accel/accelN` `core_fd`, zero SynapseAI) with seamless fallback to system `libibverbs.so.1`.
+  - Implemented multi-port striped RC-QP pooling (up to 24 active 100 Gbps ports on `hbl_0` = **2,400 Gbps / 2.4 Tbps**, configurable via `GAUDI_OPEN_ROCE_PORTS`), batched striped `IBV_WR_RDMA_WRITE_WITH_IMM` (`rdma_striped_exchange`), RDMA-capable pipelined `go_ring_broadcast`, and true zero-copy GPUDirect HBM-to-HBM `go_ring_exchange_hbm` (exchanging peer HBM DMA-BUF `{hbm_va, bytes, rkey}` + on-chip 24-TPC FP32 reduction in `go_comm_allreduce_f32` / `go_comm_allgather`).
+  - Added `tests/go_test_v07.cpp` (CTest **`8 / 8` PASS in `3.31 s`**), PyTorch `torch.gaudi_open.roce_probe_verbs()` & `CommGroup.roce_info()` (`test_torch_gaudi_open.py` **`18 / 18` PASS**), and upgraded `benchmarks/bench_fsdp2_roce.py` to benchmark 2-rank & 8-rank (`EP=8`/`TP=8`) rings + live Verbs probe (`hbl_0` `24/24` active ports, `2,400 Gbps`).
+- **Persistent Single-CS `.gplan` Bucketing & Chunked WY-GDN Prefill for `HybridMoEEngine` + Compiled Multimodal Embedding Prefill (`integrations/vllm-gaudi-open/`)**:
+  - Added pure-ALU `lookup=0` TPC kernel `kernels/k_rep4_bf16.c` (total **39 hybrid TPC kernels**) replicating pre-merged `[N, 2048]` BF16 vision+text embeddings into 4-stream Hyper-Connection state `Hs [N, 8192]`.
+  - Added C APIs to `libgaudi_open_hybrid.so` (`csrc/q4_model.{h,cpp}`) and Python bindings in `CompiledHybridLLM`: `q4_engine_get_embed_rows`, `q4_engine_prefill_embeds`, `q4_engine_prefill_embeds_mtp` (full-silicon 40L Chunked WY-GDN + MME FA2 + LPT Grouped MoE prefill + MTP `k=3` initialization from pre-merged embeddings), and `q4_engine_get_last_logits_f32` (exact FP8 `lm_head` de-scaling matching on-device argmax).
+  - Upgraded `HybridMoEEngine` (`hybrid_engine.py`) with `use_compiled="auto"` (delegating full 40L `Qwen4-35B-A3B-FP8` to `CompiledHybridLLM` — boosting decode from `8.96 tok/s` to **`163.3 tok/s` plain / `296.2 tok/s` lossless MTP `k=3`**!) plus persistent `.gplan` decode caching for the non-compiled fallback path.
+- **Multimodal OpenAI Vision Serving (`vllm serve` & `vllm_gaudi_open.serve` Image & Video Inputs)**:
+  - Added `vllm_gaudi_open/multimodal.py`: Qwen4-VL / Qwen2.5-VL image & multi-frame video preprocessor (`preprocess_image`, `preprocess_video`, PIL/NumPy/file/base64/URL), `build_multimodal_prompt_ids`, `build_mrope_positions_3d`, and `merge_vision_embeddings`.
+  - Upgraded `Qwen4VisionEncoder` (`vision_encoder.py`) to support both Gaudi2 HL-225 HBM (`go_emit_vit_block`) and co-resident exact 27-layer Qwen4-VL ViT (PatchEmbed + bilinear 2D `pos_embed` + 2D Vision RoPE + `gelu_pytorch_tanh` + SpatialMerge 2×2 + Merger MLP) alongside exclusive `/dev/accel/accel0` ownership by `CompiledHybridLLM`.
+  - Wired `Qwen4VisionEncoder` + `multimodal.py` + `q4_engine_prefill_embeds` directly into vLLM V1 `GaudiOpenWorker` & `GaudiOpenModelRunner` (`get_kv_cache_spec`, `initialize_kv_cache`, `mm_features` extraction, `_execute_hybrid_batch`).
+  - Added standalone OpenAI-compatible Multimodal HTTP Server (`python -m vllm_gaudi_open.serve`) supporting `/health`, `/v1/models`, and `/v1/chat/completions` (`image_url`, multi-frame `video_url`, text) — verified **`7 / 7` PASS** on real `Qwen4-35B-A3B-FP8` weights on Gaudi2 HL-225 silicon (`image_url` red circle → `'A red circle.'` lossless plain == MTP `k=3`, 4-frame `video_url` at **`216.9 tok/s` MTP `k=3`**, `0` SynapseAI libs).
+
 ## [0.6.1] - 2026-12-12
 
 Full-silicon performance release pushing `libgaudi_open.so` (ABI `0x000601`) and `vllm-gaudi-open` to **96.9% BF16 MME peak (`418.8 TFLOPS`), 96.7% FP8_143 MME peak (`836.6 TFLOPS`), and 93.9% HBM2E peak (`2,300.5 GB/s`)** on Intel Gaudi2 (HL-225), with a compiled AOT `.gplan` Hybrid Engine (`CompiledHybridLLM`) delivering up to **1.71× faster decode** and **+44.6% higher tokens/Joule** than Official SynapseAI `vllm-gaudi` with **zero SynapseAI libraries**.

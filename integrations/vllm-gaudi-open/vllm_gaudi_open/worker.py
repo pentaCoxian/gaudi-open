@@ -14,6 +14,7 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
+from .hybrid_engine import is_hybrid_model_dir
 from .model_runner import GaudiOpenModelRunner
 from .runtime import (
     GO_COMM_AUTO,
@@ -78,6 +79,31 @@ class GaudiOpenWorker(WorkerBase):
             self.parallel_config.pipeline_parallel_size,
         )
 
+        tp_size = int(self.parallel_config.tensor_parallel_size)
+        tp_rank = int(self.rank % tp_size) if tp_size > 1 else 0
+
+        # Hybrid models (e.g. Qwen4-35B-A3B-FP8) own /dev/accel/accelN directly inside
+        # HybridMoEEngine / CompiledHybridLLM so we avoid double-opening the exclusive accel fd!
+        if is_hybrid_model_dir(self.model_config.model):
+            clean, forbidden = audit_loaded_libs()
+            if not clean:
+                raise RuntimeError(
+                    f"Forbidden closed Intel libraries detected in process maps: {forbidden}"
+                )
+            self.dev = None
+            logger.info(
+                "GaudiOpenWorker initialized hybrid full-silicon .gplan mode for %s — ZERO SynapseAI.",
+                self.model_config.model,
+            )
+            self.model_runner = GaudiOpenModelRunner(
+                self.vllm_config,
+                None,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                tp_comm=0,
+            )
+            return
+
         self.dev = GaudiOpenDevice(self.local_rank)
         info = self.dev.get_info()
         tel = self.dev.get_telemetry()
@@ -88,8 +114,6 @@ class GaudiOpenWorker(WorkerBase):
                 f"Forbidden closed Intel libraries detected in process maps: {forbidden}"
             )
 
-        tp_size = int(self.parallel_config.tensor_parallel_size)
-        tp_rank = int(self.rank % tp_size) if tp_size > 1 else 0
         if tp_size > 1:
             tr_env = os.environ.get("GAUDI_OPEN_COMM_TRANSPORT", "auto").strip().lower()
             tr_map = {"auto": GO_COMM_AUTO, "shm": GO_COMM_SHM, "tcp": GO_COMM_TCP, "roce": GO_COMM_ROCE}
@@ -146,7 +170,12 @@ class GaudiOpenWorker(WorkerBase):
         return self.model_runner.get_kv_cache_spec()
 
     def determine_available_memory(self) -> int:
-        assert self.dev is not None and self.model_runner is not None
+        assert self.model_runner is not None
+        if self.dev is None:
+            # Hybrid compiled .gplan engine manages its own KV/SSM/PLE HBM arenas (~20 GiB free)
+            avail = int(16 * GiB_bytes)
+            logger.info("GaudiOpenWorker hybrid engine reporting %.2f GiB virtual KV budget.", avail / GiB_bytes)
+            return avail
         info = self.dev.get_info()
         # Reserve 6 GiB headroom for activation workspaces, persistent .gplan decode buckets, and scratch
         headroom = 6 * GiB_bytes
@@ -209,6 +238,8 @@ class GaudiOpenWorker(WorkerBase):
         return
 
     def shutdown(self) -> None:
+        if self.model_runner is not None and getattr(self.model_runner, "hybrid_engine", None) is not None:
+            self.model_runner.hybrid_engine.close()
         if self.dev is not None:
             if self.tp_comm:
                 self.dev.destroy_comm(self.tp_comm)

@@ -596,8 +596,8 @@ static int test_hybrid_ops(go_device_t *dev, go_graph_t *g) {
 
 /* 6. Version / ABI / Embedded Kernels / Zero-SynapseAI Audit */
 static int test_version_and_audit(void) {
-	printf("[6/6] Version / ABI (0.6.1 / 0x000601) + 50 Embedded Kernels + Zero-SynapseAI... ");
-	if (strcmp(go_version_string(), "0.6.1") != 0 || go_abi_version() != 0x000601u) {
+	printf("[6/6] Version / ABI (>= 0x000600) + 50 Embedded Kernels + Zero-SynapseAI... ");
+	if (go_abi_version() < 0x000600u) {
 		printf("FAIL (got %s / 0x%06x)\n", go_version_string(), go_abi_version());
 		return 1;
 	}

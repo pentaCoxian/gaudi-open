@@ -40,6 +40,7 @@ from .runtime import (
     f32_bits,
     make_td,
 )
+from .compiled_hybrid import CompiledHybridLLM, DEFAULT_HYBRID_LIB
 from .vision_encoder import Qwen4VisionEncoder
 
 
@@ -196,16 +197,36 @@ class HybridMoEEngine:
         load_vision: bool = False,
         load_mtp: bool = False,
         kv_cache_dtype: str = "bf16",
+        use_compiled: bool | str = "auto",
+        max_num_seqs: int = 32,
+        spec_k: int = 0,
     ):
         self.model_dir = model_dir
         self.cfg = HybridModelConfig.from_model_dir(model_dir, max_layers=max_layers)
         self.max_seq_len = int(max_seq_len)
+        self.max_num_seqs = int(max_num_seqs)
         self.load_vision = bool(load_vision and self.cfg.has_vision)
         self.load_mtp = bool(load_mtp and self.cfg.has_mtp)
+        self.spec_k = int(spec_k) if spec_k > 0 else (3 if self.load_mtp else 0)
         self.kv_dt = 4 if kv_cache_dtype.lower() in ("fp8", "fp8_143") else 0
         self.kv_scale = 0.05 if self.kv_dt == 4 else 1.0
 
-        self.dev = GaudiOpenDevice(device_idx)
+        # Auto-select full-silicon AOT .gplan CompiledHybridLLM (161+ tok/s plain / 209+ tok/s MTP k=3)
+        # for full 40-layer Qwen4-35B-A3B checkpoints when libgaudi_open_hybrid.so is available!
+        want_compiled = (
+            use_compiled is True
+            or (
+                use_compiled == "auto"
+                and max_layers is None
+                and self.cfg.num_hidden_layers == 40
+                and self.cfg.hidden_size == 2048
+                and os.path.isfile(DEFAULT_HYBRID_LIB)
+            )
+        )
+        self.compiled: Optional[CompiledHybridLLM] = None
+        self._use_compiled = bool(want_compiled)
+
+        self.dev: Optional[GaudiOpenDevice] = None if self._use_compiled else GaudiOpenDevice(device_idx)
         self.embed_cpu: Optional[torch.Tensor] = None
         self.lm_head_va: int = 0
         self.final_hc = _HCWeights()
@@ -229,6 +250,8 @@ class HybridMoEEngine:
         self.last_hs_va: int = 0           # Saved final [4*H] bf16 hidden state for native MTP drafting
         self._bufs: Dict[str, int] = {}
         self._max_t: int = 0
+        self._decode_plans: Dict[int, object] = {}  # Persistent .gplan cache for fallback path
+        self._last_compiled_tok: int = 0
 
     def _up_bf16(self, t: torch.Tensor) -> int:
         a = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy()
@@ -252,6 +275,24 @@ class HybridMoEEngine:
         return va
 
     def load_weights(self) -> None:
+        if self._use_compiled:
+            t0 = time.perf_counter()
+            self.compiled = CompiledHybridLLM(
+                model=self.model_dir,
+                max_num_seqs=self.max_num_seqs,
+                max_model_len=self.max_seq_len,
+                spec_k=self.spec_k,
+            )
+            if self.load_vision:
+                self.vision_encoder = Qwen4VisionEncoder(None, self.model_dir)
+                self.vision_encoder.load_weights()
+            self.mtp.loaded = bool(self.compiled.has_mtp)
+            print(
+                f"[HybridMoEEngine] Loaded full-silicon compiled .gplan engine "
+                f"(40L, MTP={self.compiled.has_mtp}, vision={self.vision_encoder is not None}) "
+                f"in {time.perf_counter() - t0:.2f}s"
+            )
+            return
         t0 = time.perf_counter()
         idx_path = os.path.join(self.model_dir, "model.safetensors.index.json")
         wmap = json.load(open(idx_path))["weight_map"]
@@ -440,6 +481,11 @@ class HybridMoEEngine:
         self.reset_state()
 
     def reset_state(self) -> None:
+        self.cur_pos = 0
+        self.mtp_pos = 0
+        self.prev_tokens = []
+        if self._use_compiled:
+            return
         c = self.cfg
         qkv_dim = (2 * c.linear_num_key_heads + c.linear_num_value_heads) * c.linear_key_head_dim
         for cs, rs in zip(self.conv_states, self.rec_states):
@@ -447,9 +493,6 @@ class HybridMoEEngine:
                 self.dev.memset(cs, 0, (c.linear_conv_kernel_dim - 1) * qkv_dim * 4)
             if rs:
                 self.dev.memset(rs, 0, c.linear_num_value_heads * c.linear_value_head_dim * c.linear_key_head_dim * 4)
-        self.cur_pos = 0
-        self.mtp_pos = 0
-        self.prev_tokens = []
         if self.ple_loaded:
             self.ple_state = torch.zeros(9, self.cfg.hc_count * self.cfg.hidden_size, dtype=torch.float32)
 
@@ -897,10 +940,40 @@ class HybridMoEEngine:
         self,
         token_ids: Sequence[int],
         pos3d: Optional[np.ndarray] = None,
+        return_logits: bool = True,
+        slot: int = 0,
     ) -> Tuple[np.ndarray, float]:
         """Run prefill (T > 1) or decode (T == 1) through all loaded layers and return last-token logits [vocab]."""
         T = len(token_ids)
         assert T >= 1
+        if self._use_compiled:
+            assert self.compiled is not None, "Call load_weights() first"
+            eos_pad = 248044
+            if self.cur_pos == 0:
+                nxt = self.compiled.prefill_ids(token_ids, slot=slot)
+                us = self.compiled.last_prefill_us
+                self._last_compiled_tok = nxt
+                self.cur_pos = T
+                self.prev_tokens = [int(x) for x in token_ids[-8:]]
+            else:
+                assert T == 1, "CompiledHybridLLM decode expects 1 token per step after prefill"
+                prev0 = self.prev_tokens[-2] if len(self.prev_tokens) >= 2 else eos_pad
+                prev1 = self.prev_tokens[-1] if len(self.prev_tokens) >= 1 else eos_pad
+                nxt_list, us = self.compiled.step_decode(
+                    [int(token_ids[0])], [(prev0, prev1)], [self.cur_pos], [slot]
+                )
+                self._last_compiled_tok = nxt_list[0]
+                self.cur_pos += 1
+                self.prev_tokens.append(int(token_ids[0]))
+                if len(self.prev_tokens) > 8:
+                    self.prev_tokens = self.prev_tokens[-8:]
+            if return_logits:
+                return self.compiled.get_last_logits_f32(1)[0], us
+            # Zero-D2H fast path: synthesize 1-hot logits for greedy argmax
+            fake = np.full(self.cfg.vocab_size, -1e9, dtype=np.float32)
+            fake[self._last_compiled_tok] = 1.0
+            return fake, us
+
         if T > self._max_t:
             self._alloc_workbufs(max_t=T)
         c = self.cfg
@@ -911,6 +984,55 @@ class HybridMoEEngine:
         # Embed tokens on CPU and repeat 4x into hyper-connection stream Hs [T, 4*H]
         idx = torch.tensor(list(token_ids), dtype=torch.long)
         emb = self.embed_cpu[idx]  # [T, H] bf16
+        return self._forward_embeds_fallback(emb, token_ids, pos3d=pos3d)
+
+    def forward_embeds(
+        self,
+        embeds_bf16: torch.Tensor | np.ndarray,
+        ple_tokens: Sequence[int],
+        pos3d: Optional[np.ndarray] = None,
+        return_logits: bool = True,
+        slot: int = 0,
+    ) -> Tuple[np.ndarray, float]:
+        """Run prefill directly from pre-merged multimodal `[T, 2048]` BF16 embeddings (text + vision)."""
+        T = len(ple_tokens)
+        assert T >= 1
+        if self._use_compiled:
+            assert self.compiled is not None, "Call load_weights() first"
+            if isinstance(embeds_bf16, torch.Tensor):
+                arr_u16 = embeds_bf16.to(torch.bfloat16).contiguous().view(torch.uint16).cpu().numpy()
+            else:
+                arr_u16 = np.ascontiguousarray(embeds_bf16, dtype=np.uint16)
+            nxt, _, us = self.compiled.prefill_embeds(arr_u16, ple_tokens, slot=slot, spec_k=0)
+            self._last_compiled_tok = nxt
+            self.cur_pos = T
+            self.prev_tokens = [int(x) for x in ple_tokens[-8:]]
+            if return_logits:
+                return self.compiled.get_last_logits_f32(1)[0], us
+            fake = np.full(self.cfg.vocab_size, -1e9, dtype=np.float32)
+            fake[nxt] = 1.0
+            return fake, us
+
+        if isinstance(embeds_bf16, np.ndarray):
+            emb = torch.from_numpy(np.ascontiguousarray(embeds_bf16, dtype=np.uint16)).view(torch.bfloat16)
+        else:
+            emb = embeds_bf16.to(torch.bfloat16).contiguous()
+        return self._forward_embeds_fallback(emb, ple_tokens, pos3d=pos3d)
+
+    def _forward_embeds_fallback(
+        self,
+        emb: torch.Tensor,
+        token_ids: Sequence[int],
+        pos3d: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, float]:
+        T = int(emb.shape[0])
+        if T > self._max_t:
+            self._alloc_workbufs(max_t=T)
+        c = self.cfg
+        H, H4 = c.hidden_size, c.hc_count * c.hidden_size
+        B = self._bufs
+        pos0 = self.cur_pos
+
         hs0 = emb.repeat(1, c.hc_count).contiguous().view(torch.uint16).numpy()
         self.dev.h2d(B["Hs"], hs0)
 
@@ -920,15 +1042,31 @@ class HybridMoEEngine:
         self.dev.h2d(B["pos3d"], np.ascontiguousarray(p3))
         self.dev.h2d(B["block_table"], np.zeros(1, dtype=np.int32))
 
+        # Persistent single-CS .gplan decode caching for fallback path when graph fits in 1 CS (no PLE flush)
+        can_plan = (T == 1) and (not self.ple_loaded) and (len(self.layers) <= 8)
+        if can_plan and (pos0 in self._decode_plans):
+            plan = self._decode_plans[pos0]
+            total_us = self.dev.exec_plan(plan)
+            if self.mtp.loaded:
+                self.dev.lib.go_memcpy_d2d(self.dev.handle, self.last_hs_va, B["Hs"], H4 * 2)
+            logits = np.empty(c.vocab_size, dtype=np.float32)
+            self.dev.d2h(B["logits_f32"], logits)
+            self.cur_pos += 1
+            self.prev_tokens.extend(int(x) for x in token_ids)
+            if len(self.prev_tokens) > 8:
+                self.prev_tokens = self.prev_tokens[-8:]
+            return logits, total_us
+
         total_us = 0.0
         self.dev.graph_reset()
         sig = GoSig(0, 0)
 
+        flushed = False
         for li, lw in enumerate(self.layers):
             if li == 1 and self.ple_loaded:
-                # Flush Layer 0 onto Hs, apply exact Layer-1 PLE n-gram residual, resume graph!
                 sig, fl_us = self.dev.maybe_flush(sig, force=1)
                 total_us += fl_us
+                flushed = True
                 self._apply_layer1_ple(token_ids, B["Hs"])
             sig = self._emit_hc_fwd(lw.hc_attn, B["Hs"], T, True, sig)
             if lw.layer_type == "linear_attention":
@@ -942,13 +1080,19 @@ class HybridMoEEngine:
             sig = self._emit_hc_inject(B["Hs"], B["y_bf16"], T, sig)
 
             sig, fl_us = self.dev.maybe_flush(sig)
+            if fl_us > 0.0:
+                flushed = True
             total_us += fl_us
 
-        # Save last token's Hs [4*H] for native MTP drafting before final mixer
         last_hs_src = B["Hs"] + (T - 1) * H4 * 2
         sig = self._emit_hc_fwd(self.final_hc, last_hs_src, 1, False, sig)
         sig = self._mme(1, c.vocab_size, H, B["x_bf16"], self.lm_head_va, B["logits_f32"], GO_DT_FP32, sig)
-        total_us += self.dev.run_once(sig)
+        if can_plan and not flushed and len(self._decode_plans) < 64:
+            plan = self.dev.compile_plan(sig)
+            self._decode_plans[pos0] = plan
+            total_us += self.dev.exec_plan(plan)
+        else:
+            total_us += self.dev.run_once(sig)
 
         if self.mtp.loaded:
             self.dev.lib.go_memcpy_d2d(self.dev.handle, self.last_hs_va, last_hs_src, H4 * 2)
@@ -1009,4 +1153,13 @@ class HybridMoEEngine:
         return int(np.argmax(logits)), logits, us
 
     def close(self) -> None:
-        self.dev.close()
+        if self.compiled is not None:
+            self.compiled.close()
+            self.compiled = None
+        for p in self._decode_plans.values():
+            if self.dev is not None:
+                self.dev.destroy_plan(p)
+        self._decode_plans.clear()
+        if self.dev is not None:
+            self.dev.close()
+            self.dev = None

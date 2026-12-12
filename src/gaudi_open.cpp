@@ -410,7 +410,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.6.1";
+	return "0.7.0";
 }
 
 GO_API const char *go_last_error(void)
@@ -479,6 +479,8 @@ GO_API int go_device_count(void)
 	}
 	return count;
 }
+
+static std::atomic<int> g_active_core_fd{-1};
 
 GO_API go_device_t *go_open(int dev_idx, const char *kernels_dir)
 {
@@ -563,12 +565,14 @@ GO_API go_device_t *go_open(int dev_idx, const char *kernels_dir)
 	d->sram_base = d->dev.ip.sram_base_address;
 	d->sram_cur  = d->sram_base;
 	d->sram_end  = d->sram_base + sram_sz;
+	g_active_core_fd.store(d->dev.fd);
 	return d;
 }
 
 GO_API void go_close(go_device_t *d)
 {
 	if (!d) return;
+	if (g_active_core_fd.load() == d->dev.fd) g_active_core_fd.store(-1);
 	if (d->pdma_cb_va)      gd2_unmap(&d->dev, d->pdma_cb_va);
 	if (d->ephem_kick_va)   gd2_unmap(&d->dev, d->ephem_kick_va);
 	if (d->dma_va)          gd2_unmap(&d->dev, d->dma_va);
@@ -1634,7 +1638,8 @@ GO_API go_comm_t *go_comm_create_ex(const struct go_comm_cfg *cfg)
 	int try_rdma = (tr == GO_COMM_ROCE) ? 1 : 0;
 	c->ring = go_ring_create(cfg->rank, cfg->world_size, c->slot_bytes,
 				 cfg->master_addr, cfg->master_port,
-				 cfg->roce_port, try_rdma, err_buf, sizeof(err_buf));
+				 cfg->roce_port, try_rdma, g_active_core_fd.load(),
+				 err_buf, sizeof(err_buf));
 	if (!c->ring) {
 		set_last_error("%s", err_buf[0] ? err_buf : "go_ring_create failed");
 		go_comm_destroy(c);
@@ -1677,6 +1682,65 @@ GO_API int go_comm_get_stats(const go_comm_t *c, struct go_comm_stats *out)
 	return 0;
 }
 
+GO_API int go_roce_probe_verbs(go_device_t *dev, struct go_roce_verbs_info *out)
+{
+	if (!out) return -1;
+	memset(out, 0, sizeof(*out));
+	int dmabuf_fd = -1;
+	uint64_t probe_va = 0;
+	const size_t probe_bytes = 2u * 1024u * 1024u;
+	if (dev) {
+		probe_va = go_malloc(dev, probe_bytes, 4096);
+		if (probe_va) {
+			if (go_export_dmabuf_fd(dev, probe_va, probe_bytes, &dmabuf_fd) != 0)
+				dmabuf_fd = -1;
+		}
+	}
+	int core_fd = dev ? dev->dev.fd : g_active_core_fd.load();
+	int rc = go_ring_probe_verbs(core_fd, dmabuf_fd, probe_va, dmabuf_fd >= 0 ? probe_bytes : 0u, out);
+	if (dmabuf_fd >= 0) close(dmabuf_fd);
+	if (dev && probe_va) go_free(dev, probe_va);
+	return rc;
+}
+
+GO_API int go_comm_get_roce_info(const go_comm_t *c, struct go_roce_verbs_info *out)
+{
+	if (!c || !out) return -1;
+	memset(out, 0, sizeof(*out));
+	if (c->ring) {
+		go_ring_get_roce_info(c->ring, out);
+		return 0;
+	}
+	snprintf(out->transport, sizeof(out->transport), "%s", c->transport_label.c_str());
+	return 0;
+}
+
+static int hbm_add_f32_inplace(go_device_t *dev, uint64_t dst_va, uint64_t rhs_va, size_t count)
+{
+	if (!dev || count == 0) return 0;
+	uint64_t k_bin = go_load_kernel(dev, "go_binop_f32");
+	if (!k_bin) return -1;
+	go_graph_t *g = go_graph_create(dev, 0);
+	if (!g) return -1;
+	uint32_t ne0 = (count >= 1024u) ? 1024u : (uint32_t)count;
+	while (ne0 > 1u && (count % ne0) != 0u) ne0 >>= 1;
+	uint32_t rows = (uint32_t)(count / ne0);
+	struct go_tpc_op op;
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(dst_va, GO_DT_FP32, ne0, rows, 1, 1);
+	op.tensors[1] = go_mk_td(rhs_va, GO_DT_FP32, ne0, rows, 1, 1);
+	op.tensors[2] = go_mk_td(dst_va, GO_DT_FP32, ne0, rows, 1, 1);
+	op.n_tensors = 3;
+	op.srf[0] = ne0; op.srf[1] = rows; op.srf[2] = 1; op.srf[3] = 1;
+	op.srf[4] = ne0; op.srf[5] = rows; op.srf[6] = 1; op.srf[7] = 1;
+	op.srf[8] = 0u; /* ADD */
+	op.grid[0] = rows; op.grid[1] = 1;
+	go_sig_t sig = go_emit_tpc(g, k_bin, &op, NULL, 0);
+	int rc = go_graph_run_once(dev, g, &sig, 1, 10, NULL);
+	go_graph_destroy(g);
+	return rc;
+}
+
 GO_API int go_comm_reg_dmabuf(go_comm_t *c, go_device_t *dev, uint64_t hbm_va, size_t bytes)
 {
 	if (!c || !dev || bytes == 0) {
@@ -1686,7 +1750,7 @@ GO_API int go_comm_reg_dmabuf(go_comm_t *c, go_device_t *dev, uint64_t hbm_va, s
 	int fd = -1;
 	if (go_export_dmabuf_fd(dev, hbm_va, bytes, &fd) != 0) return -1;
 	if (c->ring) {
-		int rc = go_ring_reg_dmabuf(c->ring, fd, hbm_va, bytes);
+		int rc = go_ring_reg_dmabuf(c->ring, dev->dev.fd, fd, hbm_va, bytes);
 		if (rc < 0) {
 			close(fd);
 			return -1;
@@ -1742,6 +1806,57 @@ GO_API int go_comm_allreduce_f32(go_comm_t *c, go_device_t *dev,
 	}
 
 	if (!c->ring) return -1;
+	/* v0.7 Zero-Copy GPUDirect HBM-to-HBM Ring AllReduce when dst_va + scratch fit inside registered DMA-BUF MR */
+	if (go_ring_gpudirect_is_ready(c->ring)) {
+		uint64_t db_base = go_ring_dmabuf_hbm_va(c->ring);
+		size_t   db_len  = go_ring_dmabuf_bytes(c->ring);
+		const int W = c->world_size;
+		const int R = c->rank;
+		size_t max_chunk_bytes = ((count + (size_t)W - 1u) / (size_t)W) * sizeof(float);
+		if (dst_va >= db_base && dst_va + bytes + max_chunk_bytes <= db_base + db_len) {
+			if (dst_va != src_va && go_memcpy_d2d(dev, dst_va, src_va, bytes) != 0) return -1;
+			std::vector<size_t> off((size_t)W + 1, 0);
+			for (int i = 0; i < W; i++) {
+				size_t ch = count / (size_t)W + ((size_t)i < (count % (size_t)W) ? 1u : 0u);
+				off[(size_t)i + 1] = off[(size_t)i] + ch;
+			}
+			size_t base_off = (size_t)(dst_va - db_base);
+			size_t rx_scratch_off = base_off + bytes;
+			uint64_t rx_scratch_va = db_base + rx_scratch_off;
+			/* Phase 1: Zero-Copy Reduce-Scatter directly in HBM + 24-TPC on-chip FP32 add */
+			for (int s = 0; s < W - 1; s++) {
+				int send_c = (R - s + W) % W;
+				int recv_c = (R - s - 1 + W) % W;
+				size_t s_cnt = off[(size_t)send_c + 1] - off[(size_t)send_c];
+				size_t r_cnt = off[(size_t)recv_c + 1] - off[(size_t)recv_c];
+				if (go_ring_exchange_hbm(c->ring,
+							 base_off + off[(size_t)send_c] * sizeof(float),
+							 s_cnt * sizeof(float),
+							 rx_scratch_off,
+							 r_cnt * sizeof(float),
+							 (uint32_t)s) != 0)
+					return -1;
+				if (hbm_add_f32_inplace(dev, dst_va + off[(size_t)recv_c] * sizeof(float),
+							rx_scratch_va, r_cnt) != 0)
+					return -1;
+			}
+			/* Phase 2: Zero-Copy AllGather directly into peer HBM destination offsets */
+			for (int s = 0; s < W - 1; s++) {
+				int send_c = (R - s + 1 + W) % W;
+				int recv_c = (R - s + W) % W;
+				size_t s_cnt = off[(size_t)send_c + 1] - off[(size_t)send_c];
+				size_t r_cnt = off[(size_t)recv_c + 1] - off[(size_t)recv_c];
+				if (go_ring_exchange_hbm(c->ring,
+							 base_off + off[(size_t)send_c] * sizeof(float),
+							 s_cnt * sizeof(float),
+							 base_off + off[(size_t)send_c] * sizeof(float),
+							 r_cnt * sizeof(float),
+							 (uint32_t)(W + s)) != 0)
+					return -1;
+			}
+			return 0;
+		}
+	}
 	float *acc = c->tmp_reduce.data();
 	if (go_memcpy_d2h(dev, acc, src_va, bytes) != 0) return -1;
 	if (go_ring_allreduce_f32(c->ring, acc, count) != 0) {
@@ -1828,6 +1943,28 @@ GO_API int go_comm_allgather(go_comm_t *c, go_device_t *dev,
 	}
 
 	if (!c->ring) return -1;
+	/* v0.7 Zero-Copy GPUDirect HBM-to-HBM Ring AllGather when dst_va lies inside registered DMA-BUF MR */
+	if (go_ring_gpudirect_is_ready(c->ring)) {
+		uint64_t db_base = go_ring_dmabuf_hbm_va(c->ring);
+		size_t   db_len  = go_ring_dmabuf_bytes(c->ring);
+		size_t   total_ag = (size_t)c->world_size * bytes_per_rank;
+		if (dst_va >= db_base && dst_va + total_ag <= db_base + db_len) {
+			uint64_t my_dst = dst_va + (uint64_t)c->rank * bytes_per_rank;
+			if (my_dst != src_va && go_memcpy_d2d(dev, my_dst, src_va, bytes_per_rank) != 0) return -1;
+			size_t base_off = (size_t)(dst_va - db_base);
+			const int W = c->world_size;
+			const int R = c->rank;
+			for (int s = 0; s < W - 1; s++) {
+				int send_c = (R - s + W) % W;
+				if (go_ring_exchange_hbm(c->ring,
+							 base_off + (size_t)send_c * bytes_per_rank, bytes_per_rank,
+							 base_off + (size_t)send_c * bytes_per_rank, bytes_per_rank,
+							 (uint32_t)(0xA600u + s)) != 0)
+					return -1;
+			}
+			return 0;
+		}
+	}
 	std::vector<uint8_t> all((size_t)c->world_size * bytes_per_rank);
 	uint8_t *src_host = c->tmp_buf.data();
 	if (go_memcpy_d2h(dev, src_host, src_va, bytes_per_rank) != 0) return -1;

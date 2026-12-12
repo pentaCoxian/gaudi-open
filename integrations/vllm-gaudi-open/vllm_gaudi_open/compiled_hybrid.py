@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 _PKG_DIR = Path(__file__).resolve().parent
 DEFAULT_HYBRID_LIB = str(_PKG_DIR / "libgaudi_open_hybrid.so")
 DEFAULT_HYBRID_KERNELS_DIR = str(_PKG_DIR / "hybrid_kernels")
@@ -261,6 +263,31 @@ class CompiledHybridLLM:
             ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
         ]
         L.q4_engine_mtp_step.restype = ctypes.c_int
+        L.q4_engine_get_embed_rows.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint16),
+        ]
+        L.q4_engine_get_embed_rows.restype = ctypes.c_int
+        L.q4_engine_prefill_embeds.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        L.q4_engine_prefill_embeds.restype = ctypes.c_int
+        L.q4_engine_prefill_embeds_mtp.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
+        ]
+        L.q4_engine_prefill_embeds_mtp.restype = ctypes.c_int
+        L.q4_engine_get_last_logits_f32.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
+        ]
+        L.q4_engine_get_last_logits_f32.restype = ctypes.c_int
 
     @property
     def tokenizer(self) -> OpenTokenizer:
@@ -282,6 +309,253 @@ class CompiledHybridLLM:
             raise RuntimeError(f"q4_engine_prefill(L={L}) failed rc={rc}")
         self.last_prefill_us = us.value
         return int(out_arr[0])
+
+    def get_embed_rows(self, token_ids: Sequence[int]) -> np.ndarray:
+        """Gather exact `[N, 2048]` BF16 (as uint16) embeddings directly from Gaudi2 HBM."""
+        N = len(token_ids)
+        tok_arr = (ctypes.c_int64 * N)(*[int(x) for x in token_ids])
+        out = np.empty((N, 2048), dtype=np.uint16)
+        rc = self._lib.q4_engine_get_embed_rows(
+            self._eng, tok_arr, N, out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_get_embed_rows(N={N}) failed rc={rc}")
+        return out
+
+    def prefill_embeds(
+        self,
+        embeds_bf16: np.ndarray,
+        ple_tokens: Sequence[int],
+        slot: int = 0,
+        spec_k: int = 0,
+    ) -> Tuple[int, List[int], float]:
+        """Run full-silicon 40L prefill from pre-merged `[L, 2048]` BF16 (uint16) embeddings."""
+        arr = np.ascontiguousarray(embeds_bf16, dtype=np.uint16)
+        assert arr.ndim == 2 and arr.shape[1] == 2048, f"Expected [L, 2048] uint16, got {arr.shape}"
+        L = int(arr.shape[0])
+        assert len(ple_tokens) == L
+        ple_arr = (ctypes.c_int64 * L)(*[int(x) for x in ple_tokens])
+        seq_arr = (ctypes.c_int32 * 1)(int(slot))
+        out_arr = (ctypes.c_int32 * 1)()
+        us = ctypes.c_double(0.0)
+        if spec_k > 0 and self.has_mtp:
+            draft_arr = (ctypes.c_int32 * spec_k)()
+            rc = self._lib.q4_engine_prefill_embeds_mtp(
+                self._eng, 1, L, int(spec_k),
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ple_arr, seq_arr, out_arr, draft_arr, ctypes.byref(us),
+            )
+            if rc != 0:
+                raise RuntimeError(f"q4_engine_prefill_embeds_mtp(L={L}, k={spec_k}) failed rc={rc}")
+            drafts = [int(draft_arr[d]) for d in range(spec_k)]
+        else:
+            rc = self._lib.q4_engine_prefill_embeds(
+                self._eng, 1, L,
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ple_arr, seq_arr, out_arr, ctypes.byref(us),
+            )
+            if rc != 0:
+                raise RuntimeError(f"q4_engine_prefill_embeds(L={L}) failed rc={rc}")
+            drafts = []
+        self.last_prefill_us = us.value
+        return int(out_arr[0]), drafts, float(us.value)
+
+    def get_last_logits_f32(self, batch_size: int = 1) -> np.ndarray:
+        """Read back exact `[B, 248320]` FP32 logits from the last prefill or decode step."""
+        out = np.empty((batch_size, 248320), dtype=np.float32)
+        rc = self._lib.q4_engine_get_last_logits_f32(
+            self._eng, int(batch_size), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_get_last_logits_f32(B={batch_size}) failed rc={rc}")
+        return out
+
+    def step_decode(
+        self,
+        tokens: Sequence[int],
+        prev_tokens: Sequence[Tuple[int, int]],
+        positions: Sequence[int],
+        seq_ids: Sequence[int],
+    ) -> Tuple[List[int], float]:
+        """Run ONE single-CS `.gplan` decode step for B active sequences."""
+        B = len(tokens)
+        if B not in self.compile_times_ms:
+            ms = float(self._lib.q4_engine_compile_decode(self._eng, B))
+            if ms < 0:
+                raise RuntimeError(f"q4_engine_compile_decode(B={B}) failed")
+            self.compile_times_ms[B] = ms
+        tok_arr = (ctypes.c_int64 * B)(*[int(x) for x in tokens])
+        prev_flat = [int(p) for pair in prev_tokens for p in pair]
+        prev_arr = (ctypes.c_int64 * (2 * B))(*prev_flat)
+        pos_arr = (ctypes.c_int32 * B)(*[int(x) for x in positions])
+        seq_arr = (ctypes.c_int32 * B)(*[int(x) for x in seq_ids])
+        out_arr = (ctypes.c_int32 * B)()
+        us = ctypes.c_double(0.0)
+        rc = self._lib.q4_engine_decode_step(
+            self._eng, B, tok_arr, prev_arr, pos_arr, seq_arr, out_arr, ctypes.byref(us)
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_decode_step(B={B}) failed rc={rc}")
+        return [int(out_arr[i]) for i in range(B)], float(us.value)
+
+    def generate_multimodal(
+        self,
+        embeds_bf16: np.ndarray,
+        ple_tokens: Sequence[int],
+        sampling_params: Optional[SamplingParams] = None,
+        slot: int = 0,
+        spec_k: Optional[int] = None,
+    ) -> RequestOutput:
+        """Full-silicon multimodal prefill (`embeds_bf16`) + 1-CS `.gplan` decode (plain or MTP k=3)."""
+        sp = sampling_params or SamplingParams()
+        L = len(ple_tokens)
+        k = self.spec_k if spec_k is None else int(spec_k)
+        use_mtp = k > 0 and sp.max_tokens > 1 and self.has_mtp and sp.temperature <= 0.0
+
+        stop_ids = set() if sp.ignore_eos else set(self._tokenizer.stop_token_ids)
+        if sp.stop_token_ids and not sp.ignore_eos:
+            stop_ids.update(sp.stop_token_ids)
+
+        first_tok, drafts, pf_us = self.prefill_embeds(
+            embeds_bf16, ple_tokens, slot=slot, spec_k=(k if use_mtp else 0)
+        )
+        self.last_prefill_us = pf_us
+        self.last_decode_step_us = []
+        self.last_mtp_stats = {}
+
+        if sp.temperature > 0.0:
+            logits = self.get_last_logits_f32(1)[0]
+            first_tok = self._sample_from_logits(logits, sp.temperature)
+
+        eos_pad = 248044
+        prev0 = int(ple_tokens[-2]) if L >= 2 else eos_pad
+        prev1 = int(ple_tokens[-1]) if L >= 1 else eos_pad
+        pos = L
+        generated: List[int] = []
+        finished = False
+        finish_reason = "length"
+        cur_tok = first_tok
+
+        if sp.max_tokens >= 1:
+            if not sp.ignore_eos and cur_tok in stop_ids:
+                finished = True
+                finish_reason = "stop"
+            else:
+                generated.append(cur_tok)
+                if len(generated) >= sp.max_tokens:
+                    finished = True
+
+        if sp.max_tokens > 1 and not finished:
+            if use_mtp:
+                if (1, k) not in self.mtp_compile_times_ms:
+                    ms = float(self._lib.q4_engine_compile_mtp(self._eng, 1, k))
+                    if ms < 0:
+                        raise RuntimeError(f"q4_engine_compile_mtp(B=1, k={k}) failed")
+                    self.mtp_compile_times_ms[(1, k)] = ms
+                T = k + 1
+                in_arr = (ctypes.c_int64 * T)()
+                prev_arr = (ctypes.c_int64 * 2)()
+                pos_arr = (ctypes.c_int32 * 1)()
+                seq_arr = (ctypes.c_int32 * 1)(int(slot))
+                em_arr = (ctypes.c_int32 * T)()
+                nem_arr = (ctypes.c_int32 * 1)()
+                ndraft_arr = (ctypes.c_int32 * k)()
+                us = ctypes.c_double(0.0)
+                draft_calls = 0
+                accepted_total = 0
+                steps = 0
+                while not finished:
+                    row = [cur_tok] + drafts
+                    for t in range(T):
+                        in_arr[t] = row[t]
+                    prev_arr[0] = prev0
+                    prev_arr[1] = prev1
+                    pos_arr[0] = pos
+                    rc = self._lib.q4_engine_mtp_step(
+                        self._eng, 1, k, in_arr, prev_arr, pos_arr, seq_arr,
+                        em_arr, nem_arr, ndraft_arr, ctypes.byref(us),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"q4_engine_mtp_step(B=1, k={k}) failed rc={rc}")
+                    self.last_decode_step_us.append(us.value)
+                    steps += 1
+                    n_em = int(nem_arr[0])
+                    em = [int(em_arr[t]) for t in range(n_em)]
+                    hist = [prev0, prev1] + row[:n_em]
+                    prev0, prev1 = hist[-2], hist[-1]
+                    pos += n_em
+                    cur_tok = em[-1]
+                    drafts = [int(ndraft_arr[d]) for d in range(k)]
+                    draft_calls += 1
+                    accepted_total += n_em - 1
+                    for tok_id in em:
+                        if not sp.ignore_eos and tok_id in stop_ids:
+                            finished = True
+                            finish_reason = "stop"
+                            break
+                        generated.append(tok_id)
+                        if len(generated) >= sp.max_tokens:
+                            finished = True
+                            break
+                self.last_mtp_stats = {
+                    "steps": steps,
+                    "drafts": draft_calls,
+                    "accepted": accepted_total,
+                    "tok_per_step": (draft_calls + accepted_total) / max(draft_calls, 1),
+                    "accept_rate": accepted_total / max(draft_calls * k, 1),
+                }
+            else:
+                for _ in range(1, sp.max_tokens):
+                    if finished:
+                        break
+                    nxt_list, step_us = self.step_decode(
+                        [cur_tok], [(prev0, prev1)], [pos], [slot]
+                    )
+                    self.last_decode_step_us.append(step_us)
+                    prev0, prev1 = prev1, cur_tok
+                    pos += 1
+                    if sp.temperature > 0.0:
+                        logits = self.get_last_logits_f32(1)[0]
+                        nxt = self._sample_from_logits(logits, sp.temperature)
+                    else:
+                        nxt = nxt_list[0]
+                    cur_tok = nxt
+                    if not sp.ignore_eos and nxt in stop_ids:
+                        finished = True
+                        finish_reason = "stop"
+                    else:
+                        generated.append(nxt)
+
+        text = self._tokenizer.decode(generated, skip_special_tokens=True)
+        return RequestOutput(
+            request_id=str(slot),
+            prompt="",
+            prompt_token_ids=[int(x) for x in ple_tokens],
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text=text,
+                    token_ids=generated,
+                    finish_reason=finish_reason,
+                )
+            ],
+        )
+
+    @staticmethod
+    def _sample_from_logits(logits: np.ndarray, temperature: float, top_p: float = 0.95) -> int:
+        scaled = logits.astype(np.float64) / max(float(temperature), 1e-5)
+        scaled -= np.max(scaled)
+        probs = np.exp(scaled)
+        probs /= np.sum(probs)
+        if 0.0 < top_p < 1.0:
+            order = np.argsort(probs)[::-1]
+            csum = np.cumsum(probs[order])
+            cut = int(np.searchsorted(csum, top_p)) + 1
+            keep = order[: max(1, cut)]
+            p_keep = probs[keep]
+            p_keep /= np.sum(p_keep)
+            return int(np.random.choice(keep, p=p_keep))
+        return int(np.random.choice(len(probs), p=probs))
 
     def get_stats(self) -> HybridEngineStats:
         st = HybridEngineStats()

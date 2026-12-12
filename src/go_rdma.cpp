@@ -8,6 +8,7 @@
  *      (prev <-> rank <-> next) full-duplex channels (RDMA_WRITE_WITH_IMM or TCP ring fallback).
  */
 #include "go_rdma.h"
+#include "gaudi_open.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -21,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -233,12 +235,19 @@ struct go_ibv_context {
 	struct go_ibv_context_ops ops;
 };
 
+struct go_hbldv_ucontext_attr {
+	uint64_t ports_mask;
+	int      core_fd;
+};
+
 struct VerbsApi {
 	void *dl = nullptr;
+	void *dl_hbl = nullptr;
 	void **(*get_device_list)(int *) = nullptr;
 	void   (*free_device_list)(void **) = nullptr;
 	const char *(*get_device_name)(void *) = nullptr;
 	struct go_ibv_context *(*open_device)(void *) = nullptr;
+	struct go_ibv_context *(*hbldv_open_device)(void *, struct go_hbldv_ucontext_attr *) = nullptr;
 	int    (*close_device)(struct go_ibv_context *) = nullptr;
 	void  *(*alloc_pd)(struct go_ibv_context *) = nullptr;
 	int    (*dealloc_pd)(void *) = nullptr;
@@ -253,46 +262,141 @@ struct VerbsApi {
 	int    (*query_gid)(struct go_ibv_context *, uint8_t, int, struct go_ibv_gid *) = nullptr;
 	int    (*query_port)(struct go_ibv_context *, uint8_t, struct go_ibv_port_attr *) = nullptr;
 
-	bool load() {
-		dl = dlopen("libibverbs.so.1", RTLD_LAZY);
+	struct go_ibv_context *open_dev(void *ibdev, int core_fd) {
+		if (!ibdev) return nullptr;
+		const char *nm = get_device_name ? get_device_name(ibdev) : nullptr;
+		if (nm && strncmp(nm, "hbl_", 4) == 0 && core_fd >= 0 && hbldv_open_device) {
+			uint64_t pmask = 0xFFFFFFull;
+			char ppath[128];
+			snprintf(ppath, sizeof(ppath), "/sys/class/infiniband/%s/ports_mask", nm);
+			FILE *f = fopen(ppath, "r");
+			if (f) {
+				unsigned long long v = 0;
+				if (fscanf(f, "%llx", &v) == 1 && v != 0) pmask = (uint64_t)v;
+				fclose(f);
+			}
+			struct go_hbldv_ucontext_attr attr;
+			memset(&attr, 0, sizeof(attr));
+			attr.ports_mask = pmask;
+			attr.core_fd = core_fd;
+			struct go_ibv_context *ctx = hbldv_open_device(ibdev, &attr);
+			if (ctx) return ctx;
+		}
+		return open_device ? open_device(ibdev) : nullptr;
+	}
+
+	bool load_from(const char *libpath, const char *prefix, const char *hbl_provider_path) {
+		dl = dlopen(libpath, RTLD_LAZY | RTLD_GLOBAL);
 		if (!dl) return false;
-		get_device_list  = (decltype(get_device_list)) dlsym(dl, "ibv_get_device_list");
-		free_device_list = (decltype(free_device_list))dlsym(dl, "ibv_free_device_list");
-		get_device_name  = (decltype(get_device_name)) dlsym(dl, "ibv_get_device_name");
-		open_device      = (decltype(open_device))     dlsym(dl, "ibv_open_device");
-		close_device     = (decltype(close_device))    dlsym(dl, "ibv_close_device");
-		alloc_pd         = (decltype(alloc_pd))        dlsym(dl, "ibv_alloc_pd");
-		dealloc_pd       = (decltype(dealloc_pd))      dlsym(dl, "ibv_dealloc_pd");
-		create_cq        = (decltype(create_cq))       dlsym(dl, "ibv_create_cq");
-		destroy_cq       = (decltype(destroy_cq))      dlsym(dl, "ibv_destroy_cq");
-		reg_mr           = (decltype(reg_mr))          dlsym(dl, "ibv_reg_mr");
-		reg_dmabuf_mr    = (decltype(reg_dmabuf_mr))   dlsym(dl, "ibv_reg_dmabuf_mr");
-		dereg_mr         = (decltype(dereg_mr))        dlsym(dl, "ibv_dereg_mr");
-		create_qp        = (decltype(create_qp))       dlsym(dl, "ibv_create_qp");
-		destroy_qp       = (decltype(destroy_qp))      dlsym(dl, "ibv_destroy_qp");
-		modify_qp        = (decltype(modify_qp))       dlsym(dl, "ibv_modify_qp");
-		query_gid        = (decltype(query_gid))       dlsym(dl, "ibv_query_gid");
-		query_port       = (decltype(query_port))      dlsym(dl, "ibv_query_port");
-		if (!query_port) query_port = (decltype(query_port))dlsym(dl, "___ibv_query_port");
-		return get_device_list && open_device && alloc_pd && create_cq &&
-		       reg_mr && create_qp && modify_qp && query_gid;
+		if (hbl_provider_path) {
+			dl_hbl = dlopen(hbl_provider_path, RTLD_LAZY | RTLD_GLOBAL);
+			if (dl_hbl) {
+				hbldv_open_device = (decltype(hbldv_open_device))dlsym(dl_hbl, "hbldv_open_device");
+			}
+		}
+		auto sym = [&](const char *name) -> void * {
+			char buf[96];
+			snprintf(buf, sizeof(buf), "%s%s", prefix, name);
+			return dlsym(dl, buf);
+		};
+		get_device_list  = (decltype(get_device_list)) sym("get_device_list");
+		free_device_list = (decltype(free_device_list))sym("free_device_list");
+		get_device_name  = (decltype(get_device_name)) sym("get_device_name");
+		open_device      = (decltype(open_device))     sym("open_device");
+		close_device     = (decltype(close_device))    sym("close_device");
+		alloc_pd         = (decltype(alloc_pd))        sym("alloc_pd");
+		dealloc_pd       = (decltype(dealloc_pd))      sym("dealloc_pd");
+		create_cq        = (decltype(create_cq))       sym("create_cq");
+		destroy_cq       = (decltype(destroy_cq))      sym("destroy_cq");
+		reg_mr           = (decltype(reg_mr))          sym("reg_mr");
+		reg_dmabuf_mr    = (decltype(reg_dmabuf_mr))   sym("reg_dmabuf_mr");
+		dereg_mr         = (decltype(dereg_mr))        sym("dereg_mr");
+		create_qp        = (decltype(create_qp))       sym("create_qp");
+		destroy_qp       = (decltype(destroy_qp))      sym("destroy_qp");
+		modify_qp        = (decltype(modify_qp))       sym("modify_qp");
+		query_gid        = (decltype(query_gid))       sym("query_gid");
+		query_port       = (decltype(query_port))      sym("query_port");
+		if (!query_port) {
+			char buf[96];
+			snprintf(buf, sizeof(buf), "___%squery_port", prefix);
+			query_port = (decltype(query_port))dlsym(dl, buf);
+		}
+		bool ok = get_device_list && open_device && alloc_pd && create_cq &&
+			  reg_mr && create_qp && modify_qp && query_gid;
+		if (!ok) unload();
+		return ok;
+	}
+
+	bool load() {
+		/* Prefer open-source rdma-core libibverbshl.so.1 + libhbl.so.1 (Gaudi2 hbl_* provider, zero SynapseAI),
+		 * falling back cleanly to standard system libibverbs.so.1 for non-Gaudi RDMA NICs. */
+		if (load_from("/opt/habanalabs/rdma-core/lib/libibverbshl.so.1", "hlibv_",
+			      "/opt/habanalabs/rdma-core/lib/libhbl.so.1")) return true;
+		if (load_from("libibverbshl.so.1", "hlibv_", "libhbl.so.1")) return true;
+		return load_from("libibverbs.so.1", "ibv_", nullptr);
 	}
 	void unload() {
+		if (dl_hbl) { dlclose(dl_hbl); dl_hbl = nullptr; hbldv_open_device = nullptr; }
 		if (dl) { dlclose(dl); dl = nullptr; }
 	}
 };
 
-struct RdmaPeerInfo {
+enum {
+	GO_MAX_STRIPE_PORTS = 24,
+	GO_STRIPE_MIN_BYTES = 65536,
+};
+
+struct RdmaPeerPortInfo {
 	uint32_t qpn;
 	uint32_t psn;
 	uint16_t lid;
+	uint8_t  port_num;
 	uint8_t  gid_idx;
 	uint8_t  valid;
+	uint8_t  pad0[3];
 	uint8_t  gid[16];
+};
+
+struct RdmaPeerBundle {
+	uint32_t count;
+	uint32_t valid;
 	uint64_t rx_addr;
 	uint32_t rx_rkey;
 	uint32_t pad;
+	struct RdmaPeerPortInfo ports[GO_MAX_STRIPE_PORTS];
 };
+
+struct RdmaDmabufPeerInfo {
+	uint64_t hbm_va;
+	uint64_t bytes;
+	uint32_t rkey;
+	uint32_t valid;
+};
+
+struct RdmaPortQp {
+	uint8_t           port_num = 1;
+	uint8_t           gid_idx  = 0;
+	struct go_ibv_qp *qp_next  = nullptr;
+	struct go_ibv_qp *qp_prev  = nullptr;
+};
+
+static uint32_t port_speed_gbps(const struct go_ibv_port_attr &pat)
+{
+	/* Standard IB/RoCE active_speed / active_width decode (Gaudi2 hbl_0 = 100 Gbps 2X HDR) */
+	uint32_t lanes = 1;
+	if (pat.active_width == 2) lanes = 4;
+	else if (pat.active_width == 4) lanes = 8;
+	else if (pat.active_width == 8) lanes = 12;
+	else if (pat.active_width == 16) lanes = 2;
+	uint32_t per_lane = 25;
+	if (pat.active_speed == 64 || pat.active_speed == 32) per_lane = 50;
+	else if (pat.active_speed == 128) per_lane = 100;
+	else if (pat.active_speed == 16) per_lane = 25;
+	else if (pat.active_speed == 8) per_lane = 14;
+	else if (pat.active_speed == 4) per_lane = 10;
+	uint32_t gbps = lanes * per_lane;
+	return gbps > 0 ? gbps : 100u;
+}
 
 static int send_all(int fd, const void *buf, size_t len)
 {
@@ -361,33 +465,44 @@ struct go_ring_comm {
 	bool        rdma_active = false;
 	uint64_t    ops_count = 0;
 	uint64_t    bytes_transferred = 0;
+	uint64_t    rdma_posts = 0;
+	uint64_t    zero_copy_bytes = 0;
 
 	/* Direct neighbor ring TCP sockets (always established for OOB + TCP-ring fallback) */
 	int next_fd = -1; /* send to (rank + 1) % W */
 	int prev_fd = -1; /* recv from (rank - 1 + W) % W */
 
-	/* Optional Direct libibverbs RDMA_WRITE_WITH_IMM RC QPs */
-	VerbsApi               ibv;
-	struct go_ibv_context *ctx = nullptr;
-	void                  *pd  = nullptr;
-	void                  *cq_send = nullptr;
-	void                  *cq_recv = nullptr;
-	struct go_ibv_qp      *qp_next = nullptr;
-	struct go_ibv_qp      *qp_prev = nullptr;
-	struct go_ibv_mr      *mr_tx   = nullptr;
-	struct go_ibv_mr      *mr_rx   = nullptr;
-	struct go_ibv_mr      *mr_dmabuf = nullptr;
-	int                    dmabuf_fd = -1;
-	bool                   dmabuf_active = false;
-	uint8_t               *tx_buf  = nullptr;
-	uint8_t               *rx_buf  = nullptr;
-	uint64_t               next_rx_addr = 0;
-	uint32_t               next_rx_rkey = 0;
-	uint8_t                port_num = 1;
-	uint8_t                gid_idx  = 0;
+	/* Optional Multi-Port Striped libibverbs RDMA_WRITE_WITH_IMM RC QPs */
+	VerbsApi                ibv;
+	struct go_ibv_context  *ctx = nullptr;
+	void                   *pd  = nullptr;
+	void                   *cq_send = nullptr;
+	void                   *cq_recv = nullptr;
+	std::vector<RdmaPortQp> stripes;
+	struct go_ibv_mr       *mr_tx   = nullptr;
+	struct go_ibv_mr       *mr_rx   = nullptr;
+	struct go_ibv_mr       *mr_dmabuf = nullptr;
+	int                     dmabuf_fd = -1;
+	bool                    dmabuf_active = false;
+	bool                    gpudirect_ready = false;
+	uint64_t                dmabuf_hbm_va = 0;
+	size_t                  dmabuf_bytes = 0;
+	uint64_t                next_dmabuf_va = 0;
+	size_t                  next_dmabuf_bytes = 0;
+	uint32_t                next_dmabuf_rkey = 0;
+	uint8_t                *tx_buf  = nullptr;
+	uint8_t                *rx_buf  = nullptr;
+	uint64_t                next_rx_addr = 0;
+	uint32_t                next_rx_rkey = 0;
+	uint32_t                num_ports = 0;
+	uint32_t                active_ports = 0;
+	uint32_t                aggregate_gbps = 0;
+	bool                    verbs_opened = false;
+	bool                    qp_init_ok = false;
+	bool                    routable_gid = false;
 
-	std::vector<uint8_t>   tmp_rx;
-	std::vector<float>     tmp_f32;
+	std::vector<uint8_t>    tmp_rx;
+	std::vector<float>      tmp_f32;
 };
 
 static int connect_tcp(const char *ip, int port)
@@ -536,7 +651,7 @@ static bool qp_to_init(VerbsApi &ibv, struct go_ibv_qp *qp, uint8_t port)
 }
 
 static bool qp_to_rtr_rts(VerbsApi &ibv, struct go_ibv_qp *qp, uint8_t port, uint8_t sgid_idx,
-			  uint32_t local_psn, const RdmaPeerInfo &peer)
+			  uint32_t local_psn, const RdmaPeerPortInfo &peer)
 {
 	struct go_ibv_qp_attr attr;
 	memset(&attr, 0, sizeof(attr));
@@ -568,20 +683,82 @@ static bool qp_to_rtr_rts(VerbsApi &ibv, struct go_ibv_qp *qp, uint8_t port, uin
 	return ibv.modify_qp(qp, &attr, rts_mask) == 0;
 }
 
-static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port)
+struct ProbedPort {
+	uint8_t  port_num;
+	uint8_t  gid_idx;
+	uint16_t lid;
+	uint32_t speed_gbps;
+	struct go_ibv_gid gid;
+};
+
+static int max_stripe_ports_cfg()
+{
+	const char *env = getenv("GAUDI_OPEN_ROCE_PORTS");
+	if (env && env[0]) {
+		int v = atoi(env);
+		if (v >= 1 && v <= GO_MAX_STRIPE_PORTS) return v;
+	}
+	return 8; /* stripe across up to 8 x 100 Gbps = 800 Gbps by default (up to 24 via env) */
+}
+
+static void scan_device_ports(VerbsApi &ibv, struct go_ibv_context *ctx, int pref_port,
+			      uint32_t &num_ports_out, uint32_t &active_ports_out,
+			      uint32_t &agg_gbps_out, std::vector<ProbedPort> &routable_out)
+{
+	num_ports_out = 0;
+	active_ports_out = 0;
+	agg_gbps_out = 0;
+	routable_out.clear();
+	if (!ibv.query_port) return;
+
+	int max_p = (pref_port > 0 && pref_port <= GO_MAX_STRIPE_PORTS) ? pref_port : GO_MAX_STRIPE_PORTS;
+	int min_p = (pref_port > 0 && pref_port <= GO_MAX_STRIPE_PORTS) ? pref_port : 1;
+
+	for (int p = 1; p <= GO_MAX_STRIPE_PORTS; p++) {
+		struct go_ibv_port_attr pat;
+		memset(&pat, 0, sizeof(pat));
+		if (ibv.query_port(ctx, (uint8_t)p, &pat) != 0) {
+			if (p > 1) break;
+			continue;
+		}
+		num_ports_out++;
+		if (pat.state != GO_IBV_PORT_ACTIVE) continue;
+		active_ports_out++;
+		uint32_t spd = port_speed_gbps(pat);
+		agg_gbps_out += spd;
+
+		if (p < min_p || p > max_p) continue;
+		int max_gid = pat.gid_tbl_len > 0 ? std::min(pat.gid_tbl_len, 8) : 4;
+		for (int gi = 0; gi < max_gid; gi++) {
+			struct go_ibv_gid g;
+			memset(&g, 0, sizeof(g));
+			if (ibv.query_gid(ctx, (uint8_t)p, gi, &g) == 0 && gid_is_routable(g.raw)) {
+				ProbedPort pp;
+				pp.port_num = (uint8_t)p;
+				pp.gid_idx = (uint8_t)gi;
+				pp.lid = pat.lid;
+				pp.speed_gbps = spd;
+				pp.gid = g;
+				routable_out.push_back(pp);
+				break;
+			}
+		}
+	}
+}
+
+static std::mutex g_hbl_verbs_probe_mu;
+
+static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port, int core_fd)
 {
 	if (!rc->ibv.load()) return false;
+	std::unique_lock<std::mutex> probe_lk(g_hbl_verbs_probe_mu);
 	int n_dev = 0;
 	void **list = rc->ibv.get_device_list(&n_dev);
 	if (!list || n_dev <= 0) return false;
 
-	/* Prefer Gaudi2 hbl_* RoCEv2 device, else any active RDMA device with a routable GID */
+	/* Prefer Gaudi2 hbl_* RoCEv2 device, else any active RDMA device with routable GIDs */
 	void *chosen = nullptr;
-	uint8_t chosen_port = (uint8_t)(pref_port > 0 ? pref_port : 1);
-	uint8_t chosen_gid_idx = 0;
-	struct go_ibv_gid chosen_gid;
-	memset(&chosen_gid, 0, sizeof(chosen_gid));
-	uint16_t chosen_lid = 0;
+	std::vector<ProbedPort> chosen_ports;
 
 	for (int pass = 0; pass < 2 && !chosen; pass++) {
 		for (int i = 0; i < n_dev && !chosen; i++) {
@@ -590,48 +767,49 @@ static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port)
 			bool is_hbl = (strncmp(nm, "hbl_", 4) == 0);
 			if ((pass == 0 && !is_hbl) || (pass == 1 && is_hbl)) continue;
 
-			struct go_ibv_context *ctx = rc->ibv.open_device(list[i]);
+			struct go_ibv_context *ctx = rc->ibv.open_dev(list[i], core_fd);
 			if (!ctx) continue;
-			for (int gi = 0; gi < 4; gi++) {
-				struct go_ibv_gid g;
-				memset(&g, 0, sizeof(g));
-				if (rc->ibv.query_gid(ctx, chosen_port, gi, &g) == 0 && gid_is_routable(g.raw)) {
-					if (rc->ibv.query_port) {
-						struct go_ibv_port_attr pat;
-						memset(&pat, 0, sizeof(pat));
-						if (rc->ibv.query_port(ctx, chosen_port, &pat) == 0 &&
-						    pat.state == GO_IBV_PORT_ACTIVE) {
-							chosen_lid = pat.lid;
-							chosen_gid = g;
-							chosen_gid_idx = (uint8_t)gi;
-							chosen = list[i];
-							rc->rdma_dev_name = nm;
-							break;
-						}
-					}
-				}
+			uint32_t np = 0, ap = 0, ag = 0;
+			std::vector<ProbedPort> rports;
+			scan_device_ports(rc->ibv, ctx, pref_port, np, ap, ag, rports);
+			if (is_hbl && rc->rdma_dev_name.empty()) {
+				rc->rdma_dev_name = nm;
+				rc->num_ports = np;
+				rc->active_ports = ap;
+				rc->aggregate_gbps = ag;
+				rc->verbs_opened = true;
 			}
-			if (!chosen && rc->rdma_dev_name.empty() && is_hbl)
-				rc->rdma_dev_name = nm; /* record detected hbl_0 even if cable link unrouted */
+			if (!rports.empty()) {
+				chosen = list[i];
+				chosen_ports = std::move(rports);
+				rc->rdma_dev_name = nm;
+				rc->num_ports = np;
+				rc->active_ports = ap;
+				rc->aggregate_gbps = ag;
+				rc->verbs_opened = true;
+				rc->routable_gid = true;
+			}
 			rc->ibv.close_device(ctx);
 		}
 	}
 
+	const int max_stripes = max_stripe_ports_cfg();
+	if ((int)chosen_ports.size() > max_stripes) chosen_ports.resize((size_t)max_stripes);
+
 	bool ok = false;
-	RdmaPeerInfo my_to_next, my_to_prev, from_prev, from_next;
+	RdmaPeerBundle my_to_next, my_to_prev, from_prev, from_next;
 	memset(&my_to_next, 0, sizeof(my_to_next));
 	memset(&my_to_prev, 0, sizeof(my_to_prev));
 	memset(&from_prev, 0, sizeof(from_prev));
 	memset(&from_next, 0, sizeof(from_next));
 
-	if (chosen) {
-		rc->ctx = rc->ibv.open_device(chosen);
-		rc->port_num = chosen_port;
-		rc->gid_idx = chosen_gid_idx;
+	if (chosen && !chosen_ports.empty()) {
+		rc->ctx = rc->ibv.open_dev(chosen, core_fd);
 		if (rc->ctx) rc->pd = rc->ibv.alloc_pd(rc->ctx);
+		int cq_depth = std::max(128, (int)chosen_ports.size() * 32);
 		if (rc->pd) {
-			rc->cq_send = rc->ibv.create_cq(rc->ctx, 64, nullptr, nullptr, 0);
-			rc->cq_recv = rc->ibv.create_cq(rc->ctx, 64, nullptr, nullptr, 0);
+			rc->cq_send = rc->ibv.create_cq(rc->ctx, cq_depth, nullptr, nullptr, 0);
+			rc->cq_recv = rc->ibv.create_cq(rc->ctx, cq_depth, nullptr, nullptr, 0);
 		}
 		if (rc->cq_send && rc->cq_recv &&
 		    posix_memalign((void **)&rc->tx_buf, 4096, rc->max_bytes) == 0 &&
@@ -646,33 +824,59 @@ static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port)
 			qa.send_cq = rc->cq_send;
 			qa.recv_cq = rc->cq_recv;
 			qa.qp_type = GO_IBV_QPT_RC;
-			qa.cap.max_send_wr = 32;
-			qa.cap.max_recv_wr = 32;
+			qa.cap.max_send_wr = 64;
+			qa.cap.max_recv_wr = 64;
 			qa.cap.max_send_sge = 1;
 			qa.cap.max_recv_sge = 1;
-			rc->qp_next = rc->ibv.create_qp(rc->pd, &qa);
-			rc->qp_prev = rc->ibv.create_qp(rc->pd, &qa);
-		}
-		if (rc->qp_next && rc->qp_prev &&
-		    qp_to_init(rc->ibv, rc->qp_next, chosen_port) &&
-		    qp_to_init(rc->ibv, rc->qp_prev, chosen_port)) {
-			my_to_next.qpn = rc->qp_next->qp_num;
-			my_to_next.psn = (uint32_t)(0x1234 + rc->rank);
-			my_to_next.lid = chosen_lid;
-			my_to_next.gid_idx = chosen_gid_idx;
-			my_to_next.valid = 1;
-			memcpy(my_to_next.gid, chosen_gid.raw, 16);
-			my_to_next.rx_addr = (uint64_t)(uintptr_t)rc->rx_buf;
-			my_to_next.rx_rkey = rc->mr_rx->rkey;
 
-			my_to_prev = my_to_next;
-			my_to_prev.qpn = rc->qp_prev->qp_num;
-			my_to_prev.psn = (uint32_t)(0x5678 + rc->rank);
+			for (size_t k = 0; k < chosen_ports.size(); k++) {
+				const ProbedPort &pp = chosen_ports[k];
+				struct go_ibv_qp *qn = rc->ibv.create_qp(rc->pd, &qa);
+				struct go_ibv_qp *qp = rc->ibv.create_qp(rc->pd, &qa);
+				if (qn && qp &&
+				    qp_to_init(rc->ibv, qn, pp.port_num) &&
+				    qp_to_init(rc->ibv, qp, pp.port_num)) {
+					RdmaPortQp pq;
+					pq.port_num = pp.port_num;
+					pq.gid_idx = pp.gid_idx;
+					pq.qp_next = qn;
+					pq.qp_prev = qp;
+					size_t idx = rc->stripes.size();
+					rc->stripes.push_back(pq);
+					rc->qp_init_ok = true;
+
+					my_to_next.ports[idx].qpn = qn->qp_num;
+					my_to_next.ports[idx].psn = (uint32_t)(0x1234u + (uint32_t)rc->rank * 64u + (uint32_t)idx);
+					my_to_next.ports[idx].lid = pp.lid;
+					my_to_next.ports[idx].port_num = pp.port_num;
+					my_to_next.ports[idx].gid_idx = pp.gid_idx;
+					my_to_next.ports[idx].valid = 1;
+					memcpy(my_to_next.ports[idx].gid, pp.gid.raw, 16);
+
+					my_to_prev.ports[idx] = my_to_next.ports[idx];
+					my_to_prev.ports[idx].qpn = qp->qp_num;
+					my_to_prev.ports[idx].psn = (uint32_t)(0x5678u + (uint32_t)rc->rank * 64u + (uint32_t)idx);
+				} else {
+					if (qn) rc->ibv.destroy_qp(qn);
+					if (qp) rc->ibv.destroy_qp(qp);
+				}
+			}
+			if (!rc->stripes.empty()) {
+				my_to_next.count = (uint32_t)rc->stripes.size();
+				my_to_next.valid = 1;
+				my_to_next.rx_addr = (uint64_t)(uintptr_t)rc->rx_buf;
+				my_to_next.rx_rkey = rc->mr_rx->rkey;
+				my_to_prev.count = my_to_next.count;
+				my_to_prev.valid = 1;
+				my_to_prev.rx_addr = my_to_next.rx_addr;
+				my_to_prev.rx_rkey = my_to_next.rx_rkey;
+			}
 		}
 	}
 	rc->ibv.free_device_list(list);
+	probe_lk.unlock();
 
-	/* Exchange RDMA QP metadata with prev & next over the direct neighbor TCP ring */
+	/* Exchange multi-port RDMA QP metadata with prev & next over the direct neighbor TCP ring */
 	int ex_rc = 0;
 	std::thread rx_th([&]() {
 		if (recv_all(rc->prev_fd, &from_prev, sizeof(from_prev)) != 0) ex_rc = -1;
@@ -687,8 +891,26 @@ static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port)
 	rx_th2.join();
 
 	if (ex_rc == 0 && my_to_next.valid && from_prev.valid && from_next.valid) {
-		if (qp_to_rtr_rts(rc->ibv, rc->qp_next, chosen_port, chosen_gid_idx, my_to_next.psn, from_next) &&
-		    qp_to_rtr_rts(rc->ibv, rc->qp_prev, chosen_port, chosen_gid_idx, my_to_prev.psn, from_prev)) {
+		uint32_t common = std::min({my_to_next.count, from_prev.count, from_next.count});
+		std::vector<RdmaPortQp> active_stripes;
+		for (uint32_t k = 0; k < common; k++) {
+			RdmaPortQp &pq = rc->stripes[k];
+			if (qp_to_rtr_rts(rc->ibv, pq.qp_next, pq.port_num, pq.gid_idx,
+					  my_to_next.ports[k].psn, from_next.ports[k]) &&
+			    qp_to_rtr_rts(rc->ibv, pq.qp_prev, pq.port_num, pq.gid_idx,
+					  my_to_prev.ports[k].psn, from_prev.ports[k])) {
+				active_stripes.push_back(pq);
+			} else {
+				rc->ibv.destroy_qp(pq.qp_next);
+				rc->ibv.destroy_qp(pq.qp_prev);
+			}
+		}
+		for (size_t k = common; k < rc->stripes.size(); k++) {
+			rc->ibv.destroy_qp(rc->stripes[k].qp_next);
+			rc->ibv.destroy_qp(rc->stripes[k].qp_prev);
+		}
+		rc->stripes = std::move(active_stripes);
+		if (!rc->stripes.empty()) {
 			rc->next_rx_addr = from_next.rx_addr;
 			rc->next_rx_rkey = from_next.rx_rkey;
 			ok = true;
@@ -696,8 +918,11 @@ static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port)
 	}
 
 	if (!ok) {
-		if (rc->qp_next) { rc->ibv.destroy_qp(rc->qp_next); rc->qp_next = nullptr; }
-		if (rc->qp_prev) { rc->ibv.destroy_qp(rc->qp_prev); rc->qp_prev = nullptr; }
+		for (auto &pq : rc->stripes) {
+			if (pq.qp_next) rc->ibv.destroy_qp(pq.qp_next);
+			if (pq.qp_prev) rc->ibv.destroy_qp(pq.qp_prev);
+		}
+		rc->stripes.clear();
 		if (rc->mr_tx)   { rc->ibv.dereg_mr(rc->mr_tx); rc->mr_tx = nullptr; }
 		if (rc->mr_rx)   { rc->ibv.dereg_mr(rc->mr_rx); rc->mr_rx = nullptr; }
 		if (rc->cq_send) { rc->ibv.destroy_cq(rc->cq_send); rc->cq_send = nullptr; }
@@ -710,61 +935,98 @@ static bool try_init_rdma_ring(go_ring_comm_t *rc, int pref_port)
 	return ok;
 }
 
-/* Exchange 1 chunk in full duplex: send `tx_bytes` to next, receive `rx_bytes` from prev */
+/* Striped multi-port RDMA_WRITE_WITH_IMM over [1..stripes.size()] RC QPs in parallel.
+ * Works identically for pinned host MR (mr_tx->lkey -> next_rx_addr) and GPUDirect HBM DMA-BUF MR
+ * (mr_dmabuf->lkey -> next_dmabuf_va + remote_rx_off) with ZERO host copy! */
+static int rdma_striped_exchange(go_ring_comm_t *rc,
+				 uint64_t local_tx_addr, uint32_t local_lkey, size_t tx_bytes,
+				 uint64_t remote_rx_addr, uint32_t remote_rkey, size_t rx_bytes,
+				 uint32_t step_tag, bool is_zero_copy)
+{
+	if (!rc->rdma_active || rc->stripes.empty() || !rc->ctx ||
+	    !rc->ctx->ops.post_send || !rc->ctx->ops.post_recv || !rc->ctx->ops.poll_cq) {
+		return -1;
+	}
+
+	const size_t n_avail = rc->stripes.size();
+	const size_t k_tx = (tx_bytes >= GO_STRIPE_MIN_BYTES && n_avail > 1) ? n_avail : 1;
+	const size_t k_rx = (rx_bytes >= GO_STRIPE_MIN_BYTES && n_avail > 1) ? n_avail : 1;
+
+	/* 1. Post empty Recv WRs on qp_prev for each incoming stripe */
+	for (size_t k = 0; k < k_rx; k++) {
+		struct go_ibv_recv_wr rwr, *bad_rwr = nullptr;
+		memset(&rwr, 0, sizeof(rwr));
+		rwr.wr_id = ((uint64_t)step_tag << 8) | (uint64_t)k;
+		if (rc->ctx->ops.post_recv(rc->stripes[k].qp_prev, &rwr, &bad_rwr) != 0) return -1;
+	}
+
+	/* 2. Post striped IBV_WR_RDMA_WRITE_WITH_IMM WRs across k_tx active RoCE ports */
+	size_t base_chunk = tx_bytes / k_tx;
+	size_t rem = tx_bytes % k_tx;
+	size_t cur_off = 0;
+	for (size_t k = 0; k < k_tx; k++) {
+		size_t seg_len = base_chunk + (k < rem ? 1u : 0u);
+		struct go_ibv_sge sge;
+		sge.addr = local_tx_addr + cur_off;
+		sge.length = (uint32_t)seg_len;
+		sge.lkey = local_lkey;
+
+		struct go_ibv_send_wr swr, *bad_swr = nullptr;
+		memset(&swr, 0, sizeof(swr));
+		swr.wr_id = ((uint64_t)step_tag << 8) | (uint64_t)k;
+		swr.sg_list = &sge;
+		swr.num_sge = (seg_len > 0) ? 1 : 0;
+		swr.opcode = GO_IBV_WR_RDMA_WRITE_WITH_IMM;
+		swr.send_flags = GO_IBV_SEND_SIGNALED;
+		swr.imm_data = htonl((step_tag << 8) | (uint32_t)k);
+		swr.rdma.remote_addr = remote_rx_addr + cur_off;
+		swr.rdma.rkey = remote_rkey;
+		if (rc->ctx->ops.post_send(rc->stripes[k].qp_next, &swr, &bad_swr) != 0) return -1;
+		cur_off += seg_len;
+	}
+
+	/* 3. Poll completions across all k_tx sends & k_rx recvs */
+	struct go_ibv_wc wcs[GO_MAX_STRIPE_PORTS];
+	size_t got_s = 0, got_r = 0;
+	while (got_s < k_tx || got_r < k_rx) {
+		if (got_s < k_tx) {
+			int n = rc->ctx->ops.poll_cq(rc->cq_send, (int)(k_tx - got_s), wcs);
+			if (n < 0) return -1;
+			for (int i = 0; i < n; i++) {
+				if (wcs[i].status != GO_IBV_WC_SUCCESS) return -1;
+				got_s++;
+			}
+		}
+		if (got_r < k_rx) {
+			int n = rc->ctx->ops.poll_cq(rc->cq_recv, (int)(k_rx - got_r), wcs);
+			if (n < 0) return -1;
+			for (int i = 0; i < n; i++) {
+				if (wcs[i].status != GO_IBV_WC_SUCCESS) return -1;
+				got_r++;
+			}
+		}
+	}
+
+	rc->rdma_posts += k_tx;
+	rc->bytes_transferred += tx_bytes;
+	if (is_zero_copy) rc->zero_copy_bytes += tx_bytes;
+	return 0;
+}
+
+/* Exchange 1 host-buffer chunk in full duplex: send `tx_bytes` to next, receive `rx_bytes` from prev */
 static int ring_step_exchange(go_ring_comm_t *rc,
 			      const void *tx_ptr, size_t tx_bytes,
 			      void *rx_ptr, size_t rx_bytes, uint32_t step_tag)
 {
-	if (rc->rdma_active && rc->ctx && rc->ctx->ops.post_send &&
-	    rc->ctx->ops.post_recv && rc->ctx->ops.poll_cq) {
-		/* Post empty recv WR on qp_prev for RDMA_WRITE_WITH_IMM completion */
-		struct go_ibv_recv_wr rwr, *bad_rwr = nullptr;
-		memset(&rwr, 0, sizeof(rwr));
-		rwr.wr_id = step_tag;
-		if (rc->ctx->ops.post_recv(rc->qp_prev, &rwr, &bad_rwr) != 0) return -1;
-
-		/* Copy chunk into registered MR and issue IBV_WR_RDMA_WRITE_WITH_IMM to next */
-		memcpy(rc->tx_buf, tx_ptr, tx_bytes);
-		struct go_ibv_sge sge;
-		sge.addr = (uint64_t)(uintptr_t)rc->tx_buf;
-		sge.length = (uint32_t)tx_bytes;
-		sge.lkey = rc->mr_tx->lkey;
-
-		struct go_ibv_send_wr swr, *bad_swr = nullptr;
-		memset(&swr, 0, sizeof(swr));
-		swr.wr_id = step_tag;
-		swr.sg_list = &sge;
-		swr.num_sge = 1;
-		swr.opcode = GO_IBV_WR_RDMA_WRITE_WITH_IMM;
-		swr.send_flags = GO_IBV_SEND_SIGNALED;
-		swr.imm_data = htonl(step_tag);
-		swr.rdma.remote_addr = rc->next_rx_addr;
-		swr.rdma.rkey = rc->next_rx_rkey;
-		if (rc->ctx->ops.post_send(rc->qp_next, &swr, &bad_swr) != 0) return -1;
-
-		/* Poll both send & recv CQs until completion */
-		struct go_ibv_wc wc;
-		int got_s = 0, got_r = 0;
-		while (!got_s || !got_r) {
-			if (!got_s) {
-				int n = rc->ctx->ops.poll_cq(rc->cq_send, 1, &wc);
-				if (n < 0) return -1;
-				if (n > 0) {
-					if (wc.status != GO_IBV_WC_SUCCESS) return -1;
-					got_s = 1;
-				}
-			}
-			if (!got_r) {
-				int n = rc->ctx->ops.poll_cq(rc->cq_recv, 1, &wc);
-				if (n < 0) return -1;
-				if (n > 0) {
-					if (wc.status != GO_IBV_WC_SUCCESS) return -1;
-					got_r = 1;
-				}
-			}
+	if (rc->rdma_active && !rc->stripes.empty()) {
+		if (tx_bytes > 0) memcpy(rc->tx_buf, tx_ptr, tx_bytes);
+		if (rdma_striped_exchange(rc,
+					  (uint64_t)(uintptr_t)rc->tx_buf, rc->mr_tx->lkey, tx_bytes,
+					  rc->next_rx_addr, rc->next_rx_rkey, rx_bytes,
+					  step_tag, false) != 0) {
+			return -1;
 		}
-		memcpy(rx_ptr, rc->rx_buf, rx_bytes);
-		rc->bytes_transferred += tx_bytes;
+		if (rx_bytes > 0) memcpy(rx_ptr, rc->rx_buf, rx_bytes);
 		return 0;
 	}
 
@@ -780,11 +1042,87 @@ static int ring_step_exchange(go_ring_comm_t *rc,
 	return 0;
 }
 
+/* One-way RDMA-capable send/recv helpers for pipelined broadcast */
+static int ring_send_next(go_ring_comm_t *rc, const void *tx_ptr, size_t tx_bytes, uint32_t step_tag)
+{
+	if (rc->rdma_active && !rc->stripes.empty() && rc->ctx && rc->ctx->ops.post_send && rc->ctx->ops.poll_cq) {
+		const size_t n_avail = rc->stripes.size();
+		const size_t k_tx = (tx_bytes >= GO_STRIPE_MIN_BYTES && n_avail > 1) ? n_avail : 1;
+		if (tx_bytes > 0) memcpy(rc->tx_buf, tx_ptr, tx_bytes);
+		size_t base_chunk = tx_bytes / k_tx;
+		size_t rem = tx_bytes % k_tx;
+		size_t cur_off = 0;
+		for (size_t k = 0; k < k_tx; k++) {
+			size_t seg_len = base_chunk + (k < rem ? 1u : 0u);
+			struct go_ibv_sge sge;
+			sge.addr = (uint64_t)(uintptr_t)rc->tx_buf + cur_off;
+			sge.length = (uint32_t)seg_len;
+			sge.lkey = rc->mr_tx->lkey;
+			struct go_ibv_send_wr swr, *bad_swr = nullptr;
+			memset(&swr, 0, sizeof(swr));
+			swr.wr_id = ((uint64_t)step_tag << 8) | (uint64_t)k;
+			swr.sg_list = &sge;
+			swr.num_sge = (seg_len > 0) ? 1 : 0;
+			swr.opcode = GO_IBV_WR_RDMA_WRITE_WITH_IMM;
+			swr.send_flags = GO_IBV_SEND_SIGNALED;
+			swr.imm_data = htonl((step_tag << 8) | (uint32_t)k);
+			swr.rdma.remote_addr = rc->next_rx_addr + cur_off;
+			swr.rdma.rkey = rc->next_rx_rkey;
+			if (rc->ctx->ops.post_send(rc->stripes[k].qp_next, &swr, &bad_swr) != 0) return -1;
+			cur_off += seg_len;
+		}
+		struct go_ibv_wc wcs[GO_MAX_STRIPE_PORTS];
+		size_t got = 0;
+		while (got < k_tx) {
+			int n = rc->ctx->ops.poll_cq(rc->cq_send, (int)(k_tx - got), wcs);
+			if (n < 0) return -1;
+			for (int i = 0; i < n; i++) {
+				if (wcs[i].status != GO_IBV_WC_SUCCESS) return -1;
+				got++;
+			}
+		}
+		rc->rdma_posts += k_tx;
+		rc->bytes_transferred += tx_bytes;
+		return 0;
+	}
+	if (tx_bytes > 0 && send_all(rc->next_fd, tx_ptr, tx_bytes) != 0) return -1;
+	rc->bytes_transferred += tx_bytes;
+	return 0;
+}
+
+static int ring_recv_prev(go_ring_comm_t *rc, void *rx_ptr, size_t rx_bytes, uint32_t step_tag)
+{
+	if (rc->rdma_active && !rc->stripes.empty() && rc->ctx && rc->ctx->ops.post_recv && rc->ctx->ops.poll_cq) {
+		const size_t n_avail = rc->stripes.size();
+		const size_t k_rx = (rx_bytes >= GO_STRIPE_MIN_BYTES && n_avail > 1) ? n_avail : 1;
+		for (size_t k = 0; k < k_rx; k++) {
+			struct go_ibv_recv_wr rwr, *bad_rwr = nullptr;
+			memset(&rwr, 0, sizeof(rwr));
+			rwr.wr_id = ((uint64_t)step_tag << 8) | (uint64_t)k;
+			if (rc->ctx->ops.post_recv(rc->stripes[k].qp_prev, &rwr, &bad_rwr) != 0) return -1;
+		}
+		struct go_ibv_wc wcs[GO_MAX_STRIPE_PORTS];
+		size_t got = 0;
+		while (got < k_rx) {
+			int n = rc->ctx->ops.poll_cq(rc->cq_recv, (int)(k_rx - got), wcs);
+			if (n < 0) return -1;
+			for (int i = 0; i < n; i++) {
+				if (wcs[i].status != GO_IBV_WC_SUCCESS) return -1;
+				got++;
+			}
+		}
+		if (rx_bytes > 0) memcpy(rx_ptr, rc->rx_buf, rx_bytes);
+		return 0;
+	}
+	if (rx_bytes > 0 && recv_all(rc->prev_fd, rx_ptr, rx_bytes) != 0) return -1;
+	return 0;
+}
+
 extern "C" {
 
 go_ring_comm_t *go_ring_create(int rank, int world_size, size_t max_bytes,
 			       const char *master_addr, int master_port,
-			       int roce_port, int try_rdma,
+			       int roce_port, int try_rdma, int core_fd,
 			       char *err_buf, size_t err_sz)
 {
 	if (err_buf && err_sz) err_buf[0] = '\0';
@@ -809,8 +1147,12 @@ go_ring_comm_t *go_ring_create(int rank, int world_size, size_t max_bytes,
 	}
 
 	if (try_rdma) {
-		rc->rdma_active = try_init_rdma_ring(rc, roce_port);
-		rc->transport_name = rc->rdma_active ? "roce-rdma-ring" : "roce-fallback-tcp-ring";
+		rc->rdma_active = try_init_rdma_ring(rc, roce_port, core_fd);
+		if (rc->rdma_active) {
+			rc->transport_name = (rc->stripes.size() > 1) ? "roce-rdma-striped" : "roce-rdma-ring";
+		} else {
+			rc->transport_name = "roce-fallback-tcp-ring";
+		}
 	} else {
 		rc->transport_name = "tcp-ring";
 	}
@@ -820,8 +1162,11 @@ go_ring_comm_t *go_ring_create(int rank, int world_size, size_t max_bytes,
 void go_ring_destroy(go_ring_comm_t *rc)
 {
 	if (!rc) return;
-	if (rc->qp_next) rc->ibv.destroy_qp(rc->qp_next);
-	if (rc->qp_prev) rc->ibv.destroy_qp(rc->qp_prev);
+	for (auto &pq : rc->stripes) {
+		if (pq.qp_next) rc->ibv.destroy_qp(pq.qp_next);
+		if (pq.qp_prev) rc->ibv.destroy_qp(pq.qp_prev);
+	}
+	rc->stripes.clear();
 	if (rc->mr_dmabuf) rc->ibv.dereg_mr(rc->mr_dmabuf);
 	if (rc->dmabuf_fd >= 0) close(rc->dmabuf_fd);
 	if (rc->mr_tx)   rc->ibv.dereg_mr(rc->mr_tx);
@@ -842,11 +1187,128 @@ const char *go_ring_transport_name(const go_ring_comm_t *rc) { return rc ? rc->t
 const char *go_ring_rdma_dev_name(const go_ring_comm_t *rc)  { return rc ? rc->rdma_dev_name.c_str() : ""; }
 int         go_ring_rdma_is_active(const go_ring_comm_t *rc) { return (rc && rc->rdma_active) ? 1 : 0; }
 int         go_ring_dmabuf_is_active(const go_ring_comm_t *rc) { return (rc && rc->dmabuf_active) ? 1 : 0; }
+int         go_ring_gpudirect_is_ready(const go_ring_comm_t *rc) { return (rc && rc->gpudirect_ready) ? 1 : 0; }
 int         go_ring_dmabuf_fd(const go_ring_comm_t *rc)      { return rc ? rc->dmabuf_fd : -1; }
+uint64_t    go_ring_dmabuf_hbm_va(const go_ring_comm_t *rc)  { return rc ? rc->dmabuf_hbm_va : 0; }
+size_t      go_ring_dmabuf_bytes(const go_ring_comm_t *rc)   { return rc ? rc->dmabuf_bytes : 0; }
 uint64_t    go_ring_ops_count(const go_ring_comm_t *rc)      { return rc ? rc->ops_count : 0; }
 uint64_t    go_ring_bytes_transferred(const go_ring_comm_t *rc) { return rc ? rc->bytes_transferred : 0; }
 
-int go_ring_reg_dmabuf(go_ring_comm_t *rc, int dmabuf_fd, uint64_t hbm_va, size_t bytes)
+void go_ring_get_roce_info(const go_ring_comm_t *rc, struct go_roce_verbs_info *out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	if (!rc) return;
+	snprintf(out->dev_name, sizeof(out->dev_name), "%s", rc->rdma_dev_name.c_str());
+	snprintf(out->transport, sizeof(out->transport), "%s", rc->transport_name.c_str());
+	out->num_ports = rc->num_ports;
+	out->active_ports = rc->active_ports;
+	out->striped_ports = (uint32_t)rc->stripes.size();
+	out->qp_count = (uint32_t)(rc->stripes.size() * 2u);
+	out->aggregate_gbps = rc->aggregate_gbps;
+	out->verbs_opened = rc->verbs_opened ? 1 : 0;
+	out->qp_init_ok = rc->qp_init_ok ? 1 : 0;
+	out->routable_gid = rc->routable_gid ? 1 : 0;
+	out->rdma_active = rc->rdma_active ? 1 : 0;
+	out->dmabuf_mr_active = rc->dmabuf_active ? 1 : 0;
+	out->gpudirect_zero_copy = rc->gpudirect_ready ? 1 : 0;
+	out->rdma_posts = rc->rdma_posts;
+	out->zero_copy_bytes = rc->zero_copy_bytes;
+}
+
+int go_ring_probe_verbs(int core_fd, int dmabuf_fd, uint64_t hbm_va, size_t dmabuf_bytes,
+			struct go_roce_verbs_info *out)
+{
+	if (!out) return -1;
+	memset(out, 0, sizeof(*out));
+	VerbsApi ibv;
+	if (!ibv.load()) {
+		snprintf(out->transport, sizeof(out->transport), "tcp-ring");
+		return 0;
+	}
+	int n_dev = 0;
+	void **list = ibv.get_device_list(&n_dev);
+	if (!list || n_dev <= 0) {
+		ibv.unload();
+		snprintf(out->transport, sizeof(out->transport), "tcp-ring");
+		return 0;
+	}
+
+	void *chosen = nullptr;
+	const char *chosen_nm = nullptr;
+	for (int i = 0; i < n_dev; i++) {
+		const char *nm = ibv.get_device_name(list[i]);
+		if (nm && strncmp(nm, "hbl_", 4) == 0) {
+			chosen = list[i];
+			chosen_nm = nm;
+			break;
+		}
+	}
+	if (!chosen) {
+		chosen = list[0];
+		chosen_nm = ibv.get_device_name(chosen);
+	}
+	if (chosen_nm) snprintf(out->dev_name, sizeof(out->dev_name), "%s", chosen_nm);
+
+	struct go_ibv_context *ctx = ibv.open_dev(chosen, core_fd);
+	if (ctx) {
+		std::vector<ProbedPort> rports;
+		scan_device_ports(ibv, ctx, 0, out->num_ports, out->active_ports, out->aggregate_gbps, rports);
+		out->routable_gid = rports.empty() ? 0 : 1;
+
+		void *pd = ibv.alloc_pd(ctx);
+		void *cq = pd ? ibv.create_cq(ctx, 64, nullptr, nullptr, 0) : nullptr;
+		if (pd) {
+			out->verbs_opened = 1;
+			/* Probe real RC QP creation + RESET->INIT state transition on first active port */
+			if (cq) {
+				struct go_ibv_qp_init_attr qa;
+				memset(&qa, 0, sizeof(qa));
+				qa.send_cq = cq;
+				qa.recv_cq = cq;
+				qa.qp_type = GO_IBV_QPT_RC;
+				qa.cap.max_send_wr = 16;
+				qa.cap.max_recv_wr = 16;
+				qa.cap.max_send_sge = 1;
+				qa.cap.max_recv_sge = 1;
+				struct go_ibv_qp *qp = ibv.create_qp(pd, &qa);
+				if (qp) {
+					uint8_t probe_port = !rports.empty() ? rports[0].port_num : 1u;
+					if (qp_to_init(ibv, qp, probe_port)) {
+						out->qp_init_ok = 1;
+						out->qp_count = 1;
+					}
+					ibv.destroy_qp(qp);
+				}
+			}
+			/* Probe GPUDirect HBM DMA-BUF MR registration if caller supplied an exported HBM fd */
+			if (dmabuf_fd >= 0 && dmabuf_bytes > 0 && ibv.reg_dmabuf_mr) {
+				int acc = GO_IBV_ACCESS_LOCAL_WRITE | GO_IBV_ACCESS_REMOTE_WRITE | GO_IBV_ACCESS_REMOTE_READ;
+				struct go_ibv_mr *mr = ibv.reg_dmabuf_mr(pd, 0, dmabuf_bytes, hbm_va, dmabuf_fd, acc);
+				if (mr) {
+					out->dmabuf_mr_active = 1;
+					ibv.dereg_mr(mr);
+				}
+			}
+		}
+		if (cq) ibv.destroy_cq(cq);
+		if (pd) ibv.dealloc_pd(pd);
+		ibv.close_device(ctx);
+	}
+	ibv.free_device_list(list);
+	ibv.unload();
+
+	if (out->routable_gid && out->dmabuf_mr_active) {
+		snprintf(out->transport, sizeof(out->transport), "roce-gpudirect-striped");
+	} else if (out->routable_gid) {
+		snprintf(out->transport, sizeof(out->transport), "roce-rdma-striped");
+	} else {
+		snprintf(out->transport, sizeof(out->transport), "roce-fallback-tcp-ring");
+	}
+	return 0;
+}
+
+int go_ring_reg_dmabuf(go_ring_comm_t *rc, int core_fd, int dmabuf_fd, uint64_t hbm_va, size_t bytes)
 {
 	if (!rc || dmabuf_fd < 0 || bytes == 0) return -1;
 	if (rc->mr_dmabuf) {
@@ -858,7 +1320,10 @@ int go_ring_reg_dmabuf(go_ring_comm_t *rc, int dmabuf_fd, uint64_t hbm_va, size_
 		rc->dmabuf_fd = -1;
 	}
 	rc->dmabuf_fd = dmabuf_fd;
+	rc->dmabuf_hbm_va = hbm_va;
+	rc->dmabuf_bytes = bytes;
 	rc->dmabuf_active = false;
+	rc->gpudirect_ready = false;
 
 	/* Ensure Verbs API + Gaudi2 hbl_N PD are open even when probing DMA-BUF on a single-card node */
 	if (!rc->ibv.dl) rc->ibv.load();
@@ -883,8 +1348,11 @@ int go_ring_reg_dmabuf(go_ring_comm_t *rc, int dmabuf_fd, uint64_t hbm_va, size_
 				if (nm) rc->rdma_dev_name = nm;
 			}
 			if (chosen) {
-				rc->ctx = rc->ibv.open_device(chosen);
-				if (rc->ctx) rc->pd = rc->ibv.alloc_pd(rc->ctx);
+				rc->ctx = rc->ibv.open_dev(chosen, core_fd);
+				if (rc->ctx) {
+					rc->pd = rc->ibv.alloc_pd(rc->ctx);
+					rc->verbs_opened = (rc->pd != nullptr);
+				}
 			}
 			rc->ibv.free_device_list(list);
 		}
@@ -895,10 +1363,52 @@ int go_ring_reg_dmabuf(go_ring_comm_t *rc, int dmabuf_fd, uint64_t hbm_va, size_
 	rc->mr_dmabuf = rc->ibv.reg_dmabuf_mr(rc->pd, 0, bytes, hbm_va, dmabuf_fd, access);
 	if (rc->mr_dmabuf) {
 		rc->dmabuf_active = true;
-		if (rc->rdma_active) rc->transport_name = "roce-dmabuf-ring";
+		/* If RDMA ring is active across ranks, exchange remote HBM DMA-BUF {va, bytes, rkey}
+		 * so collectives can issue zero-copy HBM-to-HBM IBV_WR_RDMA_WRITE_WITH_IMM! */
+		if (rc->rdma_active && rc->world_size > 1 && rc->next_fd >= 0 && rc->prev_fd >= 0) {
+			RdmaDmabufPeerInfo my_info, from_next;
+			memset(&my_info, 0, sizeof(my_info));
+			memset(&from_next, 0, sizeof(from_next));
+			my_info.hbm_va = hbm_va;
+			my_info.bytes = bytes;
+			my_info.rkey = rc->mr_dmabuf->rkey;
+			my_info.valid = 1;
+
+			int ex_rc = 0;
+			std::thread rx_th([&]() {
+				if (recv_all(rc->next_fd, &from_next, sizeof(from_next)) != 0) ex_rc = -1;
+			});
+			if (send_all(rc->prev_fd, &my_info, sizeof(my_info)) != 0) ex_rc = -1;
+			rx_th.join();
+
+			if (ex_rc == 0 && from_next.valid) {
+				rc->next_dmabuf_va = from_next.hbm_va;
+				rc->next_dmabuf_bytes = (size_t)from_next.bytes;
+				rc->next_dmabuf_rkey = from_next.rkey;
+				rc->gpudirect_ready = true;
+				rc->transport_name = (rc->stripes.size() > 1)
+					? "roce-gpudirect-striped" : "roce-gpudirect-ring";
+			}
+		}
 		return 0;
 	}
-	return 1; /* DMA-BUF exported, driver rejected MR (e.g. unroutable/unlinked NIC); graceful fallback */
+	return 1; /* DMA-BUF exported, driver rejected MR (e.g. unrouted/unlinked NIC); graceful fallback */
+}
+
+int go_ring_exchange_hbm(go_ring_comm_t *rc,
+			 size_t local_tx_off, size_t tx_bytes,
+			 size_t remote_rx_off, size_t rx_bytes,
+			 uint32_t step_tag)
+{
+	if (!rc || !rc->gpudirect_ready || !rc->mr_dmabuf) return -1;
+	if (local_tx_off + tx_bytes > rc->dmabuf_bytes ||
+	    remote_rx_off + tx_bytes > rc->next_dmabuf_bytes) {
+		return -1;
+	}
+	return rdma_striped_exchange(rc,
+				     rc->dmabuf_hbm_va + local_tx_off, rc->mr_dmabuf->lkey, tx_bytes,
+				     rc->next_dmabuf_va + remote_rx_off, rc->next_dmabuf_rkey, rx_bytes,
+				     step_tag, true);
 }
 
 int go_ring_barrier(go_ring_comm_t *rc)
@@ -1035,14 +1545,13 @@ int go_ring_broadcast(go_ring_comm_t *rc, void *data, size_t bytes, int root)
 	if (!rc || !data || bytes == 0 || rc->world_size <= 1) return 0;
 	const int W = rc->world_size;
 	const int R = rc->rank;
-	/* Pipeline broadcast along ring: root -> (root+1)%W -> ... -> (root-1)%W */
+	/* RDMA-capable pipelined broadcast along ring: root -> (root+1)%W -> ... -> (root-1)%W */
 	int dist = (R - root + W) % W;
 	if (dist > 0) {
-		if (recv_all(rc->prev_fd, data, bytes) != 0) return -1;
+		if (ring_recv_prev(rc, data, bytes, (uint32_t)(0xBC00u + dist)) != 0) return -1;
 	}
 	if (dist < W - 1) {
-		if (send_all(rc->next_fd, data, bytes) != 0) return -1;
-		rc->bytes_transferred += bytes;
+		if (ring_send_next(rc, data, bytes, (uint32_t)(0xBC00u + dist + 1)) != 0) return -1;
 	}
 	rc->ops_count++;
 	return 0;

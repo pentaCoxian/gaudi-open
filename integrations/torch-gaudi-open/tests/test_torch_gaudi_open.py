@@ -610,11 +610,186 @@ def main() -> None:
     assert torch.isfinite(mr_y).all() and (mr_y[..., 64:] - mr_x[..., 64:]).abs().max().item() == 0.0
     print(f"[PASS] 16. Native Hardware FP8_143 MME GEMM (cos={cos16_fp8:.6f}) & 3D Interleaved MRoPE (tail exact=0.0)")
 
+    # 17. Triton-to-TPC v0.7: for-loop tiling, tl.dot 4-DCORE MME (FlashAttention-2 + SwiGLU-MLP), @triton_tpc.autotune
+    from torch_gaudi_open import triton_tpc
+    from torch_gaudi_open.triton_tpc import language as tl
+
+    # 17a. for-loop tiled reduction (tl.zeros + tl.range + mutable accumulator)
+    @triton_tpc.jit
+    def tiled_row_reduce_kernel(X_ptr, Out_ptr, K: tl.constexpr, BLOCK_N: tl.constexpr):
+        row = tl.program_id(0)
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for k in tl.range(0, K, 1):
+            x = tl.load(X_ptr + (row * K + k) * BLOCK_N + tl.arange(0, BLOCK_N))
+            acc += x * x
+        tl.store(Out_ptr + row * BLOCK_N + tl.arange(0, BLOCK_N), acc)
+
+    torch.manual_seed(77)
+    x17a_cpu = torch.randn(8, 4, 64, dtype=torch.float32) * 0.5
+    x17a_dev = x17a_cpu.to("gaudi_open")
+    o17a_dev = torch.empty((8, 64), dtype=torch.float32, device="gaudi_open")
+    tiled_row_reduce_kernel[(8,)](x17a_dev, o17a_dev, K=4, BLOCK_N=64)
+    ref17a = (x17a_cpu * x17a_cpu).sum(dim=1)
+    err17a = (o17a_dev.cpu() - ref17a).abs().max().item()
+    assert err17a < 1e-4, f"17a for-loop tiled reduce err={err17a}"
+
+    # 17b. Multi-tile online softmax via for-loop over BLOCK_K=64 (N=256 => 4 tiles)
+    @triton_tpc.jit
+    def tiled_softmax_kernel(X_ptr, Y_ptr, N: tl.constexpr, BLOCK_K: tl.constexpr):
+        row = tl.program_id(0)
+        row_off = row * N
+        m_i = tl.full((1,), -1e9, dtype=tl.float32)
+        for k in tl.range(0, N, BLOCK_K):
+            x = tl.load(X_ptr + row_off + k + tl.arange(0, BLOCK_K))
+            m_tile = tl.max(x, axis=0)
+            m_i = tl.maximum(m_i, m_tile)
+        l_i = tl.zeros((1,), dtype=tl.float32)
+        for k in tl.range(0, N, BLOCK_K):
+            x = tl.load(X_ptr + row_off + k + tl.arange(0, BLOCK_K))
+            l_i = l_i + tl.sum(tl.exp(x - m_i), axis=0)
+        for k in tl.range(0, N, BLOCK_K):
+            x = tl.load(X_ptr + row_off + k + tl.arange(0, BLOCK_K))
+            y = tl.exp(x - m_i) / l_i
+            tl.store(Y_ptr + row_off + k + tl.arange(0, BLOCK_K), y)
+
+    x17b_cpu = torch.randn(16, 256, dtype=torch.float32)
+    x17b_dev = x17b_cpu.to("gaudi_open")
+    y17b_dev = torch.empty_like(x17b_dev)
+    tiled_softmax_kernel[(16,)](x17b_dev, y17b_dev, N=256, BLOCK_K=64)
+    ref17b = F.softmax(x17b_cpu, dim=-1)
+    err17b = (y17b_dev.cpu() - ref17b).abs().max().item()
+    assert err17b < 1e-4, f"17b for-loop tiled online softmax err={err17b}"
+
+    # 17c. Python-authored Triton FlashAttention-2 (tl.dot on 4-DCORE MME + causal tl.softmax in 1 .gplan)
+    @triton_tpc.jit
+    def triton_flash_attention_2(Q, K, V, Out, scale: tl.constexpr):
+        S = tl.dot(Q, tl.trans(K))
+        P = tl.softmax(S * scale, axis=-1, causal=True)
+        O = tl.dot(P, V)
+        tl.store(Out, O)
+
+    torch.manual_seed(78)
+    B17, H17, S17, D17 = 1, 4, 64, 64
+    q17 = (torch.randn(B17, H17, S17, D17) * 0.4).to(torch.bfloat16)
+    k17 = (torch.randn(B17, H17, S17, D17) * 0.4).to(torch.bfloat16)
+    v17 = (torch.randn(B17, H17, S17, D17) * 0.4).to(torch.bfloat16)
+    o17_dev = torch.empty((B17, H17, S17, D17), dtype=torch.bfloat16, device="gaudi_open")
+    fa_scale = 1.0 / (D17 ** 0.5)
+    fa_us = triton_flash_attention_2[(1,)](
+        q17.to("gaudi_open"), k17.to("gaudi_open"), v17.to("gaudi_open"), o17_dev, scale=fa_scale
+    )
+    ref17c = F.scaled_dot_product_attention(q17.float(), k17.float(), v17.float(), is_causal=True)
+    cos17c = F.cosine_similarity(o17_dev.cpu().float().flatten(), ref17c.flatten(), dim=0).item()
+    assert cos17c > 0.999, f"17c Triton tl.dot FlashAttention-2 cos={cos17c}"
+    fa_mlir = triton_flash_attention_2.inspect_mlir()
+    assert "mme.dot_batched" in fa_mlir and "tpc.softmax_stage" in fa_mlir
+
+    # 17d. Python-authored Triton Fused SwiGLU-MLP (3x tl.dot 4-DCORE MME + fused SiLU*Up TPC in 1 .gplan)
+    @triton_tpc.jit
+    def triton_swiglu_mlp(X, W_gate, W_up, W_down, Out):
+        G = tl.dot(X, tl.trans(W_gate))
+        U = tl.dot(X, tl.trans(W_up))
+        H = G * tl.sigmoid(G) * U
+        Y = tl.dot(H, tl.trans(W_down))
+        tl.store(Out, Y)
+
+    x17d = (torch.randn(32, 128) * 0.3).to(torch.bfloat16)
+    wg17 = (torch.randn(256, 128) * 0.2).to(torch.bfloat16)
+    wu17 = (torch.randn(256, 128) * 0.2).to(torch.bfloat16)
+    wd17 = (torch.randn(128, 256) * 0.2).to(torch.bfloat16)
+    o17d_dev = torch.empty((32, 128), dtype=torch.bfloat16, device="gaudi_open")
+    mlp_us = triton_swiglu_mlp[(1,)](
+        x17d.to("gaudi_open"), wg17.to("gaudi_open"), wu17.to("gaudi_open"), wd17.to("gaudi_open"), o17d_dev
+    )
+    ref17d = (F.silu(x17d.float() @ wg17.float().T) * (x17d.float() @ wu17.float().T)) @ wd17.float().T
+    cos17d = F.cosine_similarity(o17d_dev.cpu().float().flatten(), ref17d.flatten(), dim=0).item()
+    assert cos17d > 0.999, f"17d Triton tl.dot SwiGLU-MLP cos={cos17d}"
+
+    # 17e. @triton_tpc.autotune benchmarking configs on Gaudi2 silicon
+    @triton_tpc.autotune(
+        configs=[
+            triton_tpc.Config({"BLOCK_K": 64}, num_warps=4),
+            triton_tpc.Config({"BLOCK_K": 128}, num_warps=8),
+            triton_tpc.Config({"BLOCK_K": 256}, num_warps=8),
+        ],
+        key=["N"],
+        warmup=2,
+        rep=5,
+    )
+    @triton_tpc.jit
+    def autotuned_softmax_kernel(X_ptr, Y_ptr, N: tl.constexpr, BLOCK_K: tl.constexpr):
+        row = tl.program_id(0)
+        row_off = row * N
+        m_i = tl.full((1,), -1e9, dtype=tl.float32)
+        for k in tl.range(0, N, BLOCK_K):
+            x = tl.load(X_ptr + row_off + k + tl.arange(0, BLOCK_K))
+            m_i = tl.maximum(m_i, tl.max(x, axis=0))
+        l_i = tl.zeros((1,), dtype=tl.float32)
+        for k in tl.range(0, N, BLOCK_K):
+            x = tl.load(X_ptr + row_off + k + tl.arange(0, BLOCK_K))
+            l_i = l_i + tl.sum(tl.exp(x - m_i), axis=0)
+        for k in tl.range(0, N, BLOCK_K):
+            x = tl.load(X_ptr + row_off + k + tl.arange(0, BLOCK_K))
+            tl.store(Y_ptr + row_off + k + tl.arange(0, BLOCK_K), tl.exp(x - m_i) / l_i)
+
+    x17e_cpu = torch.randn(32, 256, dtype=torch.float32)
+    x17e_dev = x17e_cpu.to("gaudi_open")
+    y17e_dev = torch.empty_like(x17e_dev)
+    autotuned_softmax_kernel[(32,)](x17e_dev, y17e_dev, N=256)
+    err17e = (y17e_dev.cpu() - F.softmax(x17e_cpu, dim=-1)).abs().max().item()
+    assert err17e < 1e-4, f"17e autotuned softmax err={err17e}"
+    assert autotuned_softmax_kernel.best_config is not None
+    bench_entries = autotuned_softmax_kernel.benchmark_results[(256,)]
+    assert len(bench_entries) == 3, f"Expected 3 autotune benchmarks, got {len(bench_entries)}"
+    best_cfg = autotuned_softmax_kernel.best_config
+    print(
+        f"[PASS] 17. Triton-to-TPC v0.7 (for-loop reduce err={err17a:.1e}, tiled-softmax err={err17b:.1e}, "
+        f"tl.dot FA2 cos={cos17c:.6f} {fa_us:.1f}us, tl.dot SwiGLU cos={cos17d:.6f} {mlp_us:.1f}us, "
+        f"autotune best={best_cfg.kwargs} {bench_entries[0][1]:.1f}us, lookup=0)"
+    )
+
+    # 18. RoCE Verbs GPUDirect Stack Probe + 8-Rank Ring Collectives (EP=8 / TP=8)
+    vi18 = torch.gaudi_open.roce_probe_verbs()
+    assert vi18.get("verbs_opened") and vi18.get("num_ports", 0) >= 1, f"roce_probe_verbs failed: {vi18}"
+    W18 = 8
+    port18 = 29830 + (os.getpid() % 100)
+    errs18 = [None] * W18
+    rinfo18 = [None] * W18
+
+    def _worker18(r):
+        try:
+            cg = torch_gaudi_open._C.CommGroup("go_v07_py8", r, W18, 256 * 1024, "roce", "127.0.0.1", port18, 0)
+            t = torch.full((1024,), float(r + 1), dtype=torch.float32, device="gaudi_open")
+            cg.reg_dmabuf(t)
+            cg.allreduce(t)
+            got = t.cpu()[0].item()
+            assert abs(got - 36.0) < 1e-3, f"rank {r} AR got {got}"
+            b = torch.full((256,), 77.5 if r == 2 else 0.0, dtype=torch.float32, device="gaudi_open")
+            cg.broadcast(b, 2)
+            assert abs(b.cpu()[0].item() - 77.5) < 1e-4
+            rinfo18[r] = cg.roce_info()
+            cg.barrier()
+            cg.destroy()
+        except Exception as e:
+            errs18[r] = e
+
+    ths18 = [threading.Thread(target=_worker18, args=(r,)) for r in range(W18)]
+    for th in ths18:
+        th.start()
+    for th in ths18:
+        th.join()
+    for r, e in enumerate(errs18):
+        assert e is None, f"Rank {r} failed: {e}"
+    print(
+        f"[PASS] 18. RoCE Verbs GPUDirect Probe ({vi18['dev_name']} {vi18['active_ports']}/{vi18['num_ports']} ports "
+        f"{vi18['aggregate_gbps']}Gbps) + 8-Rank Ring AR+Bcast ({rinfo18[0]['transport']})"
+    )
+
     clean, bad = torch.gaudi_open.audit_zero_synapse()
     assert clean, f"Forbidden closed libs loaded: {bad}"
     stats_end = torch_gaudi_open._C.get_stats()
     print(f"[STATS] mme={stats_end['mme_calls']}, tpc={stats_end['tpc_calls']}, pdma={stats_end['pdma_calls']}, sdpa={stats_end['sdpa_calls']}, plan_execs={stats_end['plan_execs']} | 0 SynapseAI libs!")
-    print("=== ALL 16/16 torch.gaudi_open v0.6 PRIVATEUSE1 TESTS PASSED! ===")
+    print("=== ALL 18/18 torch.gaudi_open v0.7 PRIVATEUSE1 TESTS PASSED! ===")
 
 
 if __name__ == "__main__":

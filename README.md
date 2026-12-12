@@ -8,14 +8,15 @@
 
 ---
 
-## Highlights (v0.6.1)
+## Highlights (v0.7.0)
 
-- **Full-Silicon Core Driver & Runtime (`libgaudi_open.so`, ABI `0x000601`, MIT)**:
+- **Full-Silicon Core Driver & Runtime (`libgaudi_open.so`, ABI `0x000700`, MIT)**:
   - **96.9% BF16 MME peak (`418.8 TFLOPS`), 96.7% FP8_143 MME peak (`836.6 TFLOPS`), and 93.9% HBM2E peak (`2,300.5 GB/s`)** via K-chunked 2D dual A+B SB reuse, SRAM-resident FP8 transients, and LPT shared-expert-splitting grouped MME (`benchmarks/bench_silicon_peak.cpp`).
+  - **Zero-Copy Multi-Node RoCE Verbs GPUDirect `ibv_post_send` Data Path (`go_roce_probe_verbs`, `go_comm_get_roce_info`, `go_ring_exchange_hbm`)**: opens Gaudi2 `hbl_0` (`24/24` active 100 Gbps ports = **`2,400 Gbps` / `2.4 Tbps`**) via open-source `rdma-core` `libibverbshl.so.1` + `libhbl.so.1` (`hbldv_open_device` sharing the active `/dev/accel/accelN` fd, zero SynapseAI), with multi-port RC-QP striping (`GAUDI_OPEN_ROCE_PORTS`), batched `IBV_WR_RDMA_WRITE_WITH_IMM`, RDMA-capable broadcast, and zero-copy HBM DMA-BUF peer RKey exchange + on-chip 24-TPC reduction.
   - Clean-room 4-DCORE MME descriptor generator (`BF16`, `FP16`, `FP32`, `FP8_143`, `FP8_152`, `split_k`, batched & grouped GEMM).
   - **Native Hardware FP8_143 (`go_emit_gemm_fp8_mme`) & NVFP4 (`E2M1` + per-16 `E4M3` micro-scales, `go_emit_gemm_nvfp4_mme`) MME GEMM**: dynamic per-row activation quantization + 2× MAC FP8 MME (`cos=0.999696`, `65.4 us`) and 4× smaller SRAM-tiled NVFP4 MME (`cos=1.000000`, `84.7 us`).
   - **Vision-Encoder (ViT / PatchEmbed / 3D MRoPE) Primitives (`go_emit_mrope_3d`, `go_emit_vit_block`)**: supports both `Qwen4-VL` interleaved `[11, 11, 10]` and `Qwen2.5-VL` contiguous 3D MRoPE plus full Vision Transformer blocks (LayerNorm, QKV+Bias, 2D RoPE, Bidirectional MME-FA2, Proj+Res, `GELU_tanh` MLP, SpatialMerge2×2).
-  - **Native Asynchronous Dual-Stream Compute/Comm/DMA Overlap** (`go_stream_t`, `go_event_t`), **GPUDirect-Style HBM DMA-BUF RDMA Ring** (`go_export_dmabuf_fd`, `go_comm_reg_dmabuf`, `go_comm_alltoall`), **SRAM-Tiled MME FA2 Forward & Backward**, and **Grouped MME Block-FP8 Prefill MoE** (`go_emit_moe_prefill_fp8_blk_mme`).
+  - **Native Asynchronous Dual-Stream Compute/Comm/DMA Overlap** (`go_stream_t`, `go_event_t`), **SRAM-Tiled MME FA2 Forward & Backward**, and **Grouped MME Block-FP8 Prefill MoE** (`go_emit_moe_prefill_fp8_blk_mme`).
   - 26-queue Upper-CP `.gplan` DAG compiler, 82 GiB coalescing HBM allocator, 48 MiB SRAM bump allocator, zero-`libhlml` telemetry, zero-`libhcl` RoCE discovery (`hbl_0`, 24×100 Gbps), and `/proc/self/maps` zero-SynapseAI self-audit.
 - **50 Embedded Pure-ALU Open TPC Kernels (`kernels/`, MIT, `lookup=0`, `897.5 KiB`)**:
   - Casts, 4D strided copy/permute, binary/unary/SwiGLU/GeGLU/ReGLU, RMSNorm/LayerNorm, Softmax, RoPE, **3D MRoPE (`go_mrope_3d`)**, `GET_ROWS`/`SET_ROWS`, batched GQA GEMM, and fused 24-TPC decoupled AdamW (`go_adamw_step_f32`).
@@ -25,20 +26,21 @@
   - **Device-Side Fused Sparse MoE** (`go_moe_topk_softmax`, `go_moe_routed_gemv_{bf16,fp8,fp8_blk,w4a8}`, `go_dequant_fp8_blk_bf16`, `go_moe_combine_f32`).
 - **Drop-In `llama.cpp` / `ggml` Backend (`integrations/ggml-gaudi/`, MIT)**:
   - **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` passing on Gaudi2 silicon; vectorized 4D `Q8_0` KV dequant + MME-FA2 (`198.82 t/s` `pp512`, `194.17 t/s` `pp2048` on `Q4_K_M`, `11.6×` speedup).
-- **Out-of-Tree `vLLM` V1 Platform Plugin (`integrations/vllm-gaudi-open/`, Apache-2.0)**:
-  - Works with standard unmodified `vllm.LLM` and `vllm serve` (`TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS=gaudi_open`).
-  - **Compiled AOT `.gplan` Hybrid `Qwen4-35B-A3B-FP8` Engine (`CompiledHybridLLM`, `libgaudi_open_hybrid.so` + 38 pure-ALU `lookup=0` TPC kernels)**: runs all 40 layers (30× Chunked WY-GDN + 10× FullAttn + 10,240 native FP8 experts + Layer-1 PLE + Single-CS Fused Lossless MTP `k=3`) at up to **`161.4 tok/s` (`B=1` plain, `1.71×` vs SynapseAI)**, **`209.3 tok/s` (`B=1` MTP `k=3`)**, **`1,153.9 tok/s` (`B=32` plain, `1.34×` vs SynapseAI)**, and **`6,029 tok/s` sustained `Prefill-1024` at `192.4 W` (`+42.3%` tok/J vs SynapseAI)** with **`0` SynapseAI libs**! Also retains `HybridMoEEngine` + `Qwen4VisionEncoder` for 27-layer VLM multimodal support.
+- **Out-of-Tree `vLLM` V1 Platform Plugin & Multimodal Vision Server (`integrations/vllm-gaudi-open/`, Apache-2.0)**:
+  - Works with standard unmodified `vllm.LLM`, `vllm serve`, and `python -m vllm_gaudi_open.serve` (`TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS=gaudi_open`).
+  - **Compiled AOT `.gplan` Hybrid `Qwen4-35B-A3B-FP8` Engine (`CompiledHybridLLM` + `HybridMoEEngine`, `libgaudi_open_hybrid.so` + 39 pure-ALU `lookup=0` TPC kernels)**: runs all 40 layers (30× Chunked WY-GDN + 10× FullAttn + 10,240 native FP8 experts + Layer-1 PLE + Single-CS Fused Lossless MTP `k=3`) at **`161.4–163.3 tok/s` (`B=1` plain, `1.71×` vs SynapseAI)**, **`209.3–296.2 tok/s` (`B=1` lossless MTP `k=3`)**, **`1,153.9 tok/s` (`B=32` plain, `1.34×` vs SynapseAI)**, and **`6,029 tok/s` sustained `Prefill-1024` at `192.4 W` (`+42.3%` tok/J vs SynapseAI)** with **`0` SynapseAI libs**!
+  - **Multimodal OpenAI Vision & Video Serving (`multimodal.py`, `vision_encoder.py`, `serve.py`, `model_runner.py`, `q4_engine_prefill_embeds_mtp`)**: end-to-end OpenAI `/v1/chat/completions` serving for base64/file/URL `image_url` and multi-frame `video_url` inputs wired through 27-layer `Qwen4VisionEncoder` + 3D MRoPE + compiled 40-layer `.gplan` prefill & lossless MTP `k=3` decode (`216.9 tok/s` on 4-frame video, exact `'A red circle.'` recognition on real `Qwen4-35B-A3B-FP8` weights!).
   - **FP8_143 KV Cache (`GAUDI_OPEN_KV_CACHE_DTYPE=fp8`, 2× smaller KV HBM)** + **Chunked Prefill (`GAUDI_OPEN_CHUNK_SIZE`)** + Block-FP8 & W4A8 MoE + Multi-Card `TP=2/4/8` & `EP=2/4/8` + Checkpoint-Native MTP + MME-FA2 + PagedAttention + APC.
 - **PyTorch `PrivateUse1` Backend (`integrations/torch-gaudi-open/`, MIT)**:
-  - Native `device="gaudi_open"` (`torch.gaudi_open`), **Native PyTorch `FSDP2` (`fully_shard`) / `DTensor` / `DeviceMesh` + LoRA** (`torch.gaudi_open.{init_device_mesh, apply_fsdp2, inject_lora}` + `benchmarks/bench_fsdp2_roce.py`), **Open-Source Triton-to-TPC / MLIR Kernel Frontend (`@triton_tpc.jit` → MLIR `tpc` dialect → `lookup=0` Gaudi2 ELF → `.gplan`)**, **`ProcessGroupGaudiOpen`**, **SRAM-Tiled MME FA2 Backward**, **`FusedAdamW`**, **Single-`.gplan` Compiled Training**, and **`torch.compile(backend="gaudi_open", dynamic=True)`**.
+  - Native `device="gaudi_open"` (`torch.gaudi_open`), **Triton-to-TPC `tl.dot` (4-DCORE MME Lowering), `for`-Loop Tiling & `@triton_tpc.autotune`** (Python-authored Triton FlashAttention-2 `cos=0.999999` & SwiGLU-MLP `cos=0.999995` in 1 `.gplan`, `lookup=0`), **Native PyTorch `FSDP2` (`fully_shard`) / `DTensor` / `DeviceMesh` + LoRA**, **`ProcessGroupGaudiOpen`** (2-rank & 8-rank RoCE Verbs GPUDirect probe), **SRAM-Tiled MME FA2 Backward**, **`FusedAdamW`**, **Single-`.gplan` Compiled Training**, and **`torch.compile(backend="gaudi_open", dynamic=True)`**.
 - **Prebuilt GitHub Release Artifacts (`scripts/package_release.sh`)**:
-  - Prebuilt `.bin` kernel tarball (`-DGAUDI_OPEN_PREBUILT_KERNELS_DIR=...`, zero `tpc-clang` required), staged `libgaudi_open.so.0.6.1` tarball, prebuilt Python wheels (`vllm_gaudi_open` with `libgaudi_open_hybrid.so` + 38 hybrid kernels, `torch_gaudi_open`), and `SHA256SUMS.txt`.
+  - Prebuilt `.bin` kernel tarball (`-DGAUDI_OPEN_PREBUILT_KERNELS_DIR=...`, zero `tpc-clang` required), staged `libgaudi_open.so.0.7.0` tarball, prebuilt Python wheels (`vllm_gaudi_open` with `libgaudi_open_hybrid.so` + 39 hybrid kernels, `torch_gaudi_open`), and `SHA256SUMS.txt`.
 
 ---
 
 ## Silicon Verification & Benchmarks (Intel Gaudi2 HL-225)
 
-### Hardware Self-Tests (`ctest`: `go_test_core` + `go_test_kernels` + `go_test_v02`..`go_test_v06` — `7 / 7` PASS in `3.02 s`)
+### Hardware Self-Tests (`ctest`: `go_test_core` + `go_test_kernels` + `go_test_v02`..`go_test_v07` — `8 / 8` PASS in `3.31 s`)
 - `go_test_core` (`9 / 9` PASS): telemetry, HBM, 48 MiB SRAM MME GEMM (`max_err=0.00000`, `22.9 us`), FP16/FP32/FP8_143 MME, 45 embedded kernels, async fences (`21.3 us`), 4800-monitor auto-flush stress (`0.76 ms`), non-aborting errors, 2-rank SHM AllReduce + AllGather, `0` forbidden libs.
 - `go_test_kernels` (`4 / 4` PASS): `Q4_K` dequant `0.00000` / GEMV `0.00020`, `Q6_K` dequant `0.00000` / GEMV `0.00024`, Paged Causal FlashAttention `0.00098`, Dynamic FP8_143 MME `cos=0.998985`.
 - `go_test_v02` (`3 / 3` PASS): MME-FA2 `S=2048` **`70–82×` faster** than pure-TPC; RoCE NIC `hbl_0` `24/24` active 100 Gbps ports; `tcp-ring` collectives PASS.
@@ -57,7 +59,11 @@
   - **3D Multimodal RoPE (`go_emit_mrope_3d`)**: `Qwen4-VL` interleaved `[11, 11, 10]` **`max_err=2.68e-06` (`cos=1.000000`)** | `Qwen2.5-VL` contiguous **`max_err=2.31e-06` (`cos=1.000000`)**.
   - **Vision-Encoder ViT Block (`C=1152, H=16, D=72, M=4304`) + SpatialMerge2×2**: **`cos=0.999989`**, `merge_diffs=0` (`418.6 us`).
   - **Hybrid Qwen4 Helpers (`go_hybrid_ops`)**: `hc_mix=0.999999`, `hc_inject=0.999999`, `gdn_l2=1.000000`, `gdn_norm_silu=0.999999` (`44.1 us`).
-  - **Version / ABI (`0.6.1` / `0x000601`) + 50 Embedded Kernels + Zero-SynapseAI**: `0` closed Intel libraries loaded.
+  - **Version / ABI (`>= 0x000600`) + 50 Embedded Kernels + Zero-SynapseAI**: `0` closed Intel libraries loaded.
+- `go_test_v07` (`3 / 3` PASS):
+  - **Version / ABI (`0.7.0` / `0x000700`) + Zero-SynapseAI**: `0` closed Intel libraries loaded.
+  - **Live RoCE Verbs Stack Probe (`go_roce_probe_verbs`)**: opens `hbl_0` via open `libibverbshl.so.1` + `libhbl.so.1` (`hbldv_open_device`), verifies **`24/24` active 100 Gbps ports (`2,400 Gbps`)** + PD allocation + HBM DMA-BUF export.
+  - **8-Rank (`W=8`) Multi-Transport Ring Collectives (`go_comm_*` + `go_comm_get_roce_info`)**: `AllReduce-FP32`, `AllReduce-BF16`, `AllGather`, `EP=8 AllToAll`, RDMA-capable `Broadcast`, and HBM DMA-BUF registration PASS.
 
 ### Silicon Roofline Peak (`benchmarks/bench_silicon_peak.cpp`, Gaudi2 HL-225, `0` SynapseAI libs)
 
@@ -117,7 +123,11 @@ Fresh back-to-back runs on the exact same HL-225 card, same model, same prompts,
 - **Full End-to-End Hybrid `Qwen4-35B-A3B-FP8` + 27-Layer Multimodal Vision Encoder (`HybridMoEEngine` + `Qwen4VisionEncoder`)**:
   - **27-Layer Real `Qwen4-VL` Vision Encoder** (`PatchEmbed -> 27× ViT Block -> SpatialMerge2×2 -> Merger MLP` vs CPU FP32): **`cos = 0.999829`**.
   - **4-Layer Hybrid Prefix** (3× Gated-DeltaNet + 1× FullAttn + 1,024 native Block-FP8 experts vs CPU FP32): **`cos = 0.999961`** (prefill) / **`cos = 0.999499`** (stateful decode), exact top-1 token match on both.
-  - **Full 40-Layer End-to-End Generation on a Single 96 GB HL-225 Card** (30× GDN + 10× FullAttn + 10,240 native FP8 experts + Layer-1 PLE + MTP + 27-layer ViT): loads in `14.3 s`, decodes at **`8.96 tok/s`** (`"The capital of France is"` → `" Paris. The capital of France is not London..."`), **`0` SynapseAI libs**.
+  - **Full 40-Layer Compiled `.gplan` & Multimodal OpenAI Vision Serving on a Single 96 GB HL-225 Card** (`tests/test_v07_multimodal.py` — **`7 / 7` PASS**):
+    - Compiled Text (`HybridMoEEngine` / `CompiledHybridLLM`): **`163.3 tok/s`** plain / **`296.2 tok/s`** lossless MTP `k=3` (bit-exact `k=0 == k=3`).
+    - OpenAI `/v1/chat/completions` Base64 PNG Image (`image_url`, red circle): `vision=501.2 ms`, `prefill=55.5 ms`, lossless `plain == MTP k=3` → **`'A red circle.'`**.
+    - OpenAI `/v1/chat/completions` 4-Frame RGB Video (`video_url.frames`): `vision=563.6 ms`, **`216.9 tok/s` MTP `k=3`**.
+    - Exact FP32 Logits Readback (`q4_engine_get_last_logits_f32`): `argmax == on-device argmax` + vLLM V1 `mm_features` & 3D MRoPE PASS + **`0` SynapseAI libs**.
 
 ### `llama.cpp` (`ggml-gaudi`)
 - **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` PASS (`1,343 / 1,343` `FLASH_ATTN_EXT` including `F16`/`BF16`/`Q8_0` KV caches up to `kv=16384`).
@@ -127,7 +137,7 @@ Fresh back-to-back runs on the exact same HL-225 card, same model, same prompts,
   - `IQ4_XS`: **`111.87 t/s`** (`pp512`, **`6.54×` faster**), `21.79 t/s` (`tg64`).
 
 ### PyTorch `PrivateUse1` (`torch.gaudi_open`)
-- **`16 / 16`** hardware self-tests PASS (`0` SynapseAI libs):
+- **`18 / 18`** hardware self-tests PASS (`0` SynapseAI libs):
   - HBM + PDMA, 4-DCORE MME (`BF16`/`FP32`/`BMM`), 24-TPC pure-ALU ops, eager `SwiGLUBlock` (`cos=1.000001`), native MME-FA2 SDPA (`cos=0.999996`), full Autograd + SGD training (`grad_err=0.000000`, loss `1.0127 → 0.0431`).
   - **`torch.compile(backend="gaudi_open")` Single-CS `.gplan`**: **`7.22×` faster** (`0.19 ms` vs `1.38 ms`); **`dynamic=True` Full Attention+SDPA+SwiGLU Layer** (`S=64/128/256`, `cos=1.00000`); **Automatic FX Subgraph Partitioning** (`max_err=0.000000`).
   - **Multi-Tile SRAM-Tiled MME FA2 Backward (`torch.gaudi_open.flash_attention`) + `FusedAdamW`**: `S=256` causal GQA **`dQ=0.999992, dK=0.999992, dV=0.999996`**, `FusedAdamW` `err=0.000001`, Attention+LoRA loss `1.0026 → 0.6730`.
@@ -136,6 +146,8 @@ Fresh back-to-back runs on the exact same HL-225 card, same model, same prompts,
   - **Open-Source Triton-to-TPC / MLIR Frontend (`@triton_tpc.jit`)**: compiles Python Triton kernels through typed MLIR `tpc` dialect IR → pure-ALU `lookup=0` Gaudi2 ELF → `.gplan`: RMSNorm (`err=9.54e-07`, `24.3 us`), Softmax (`err=7.45e-09`, `31.7 us`), Triton+MME single-`.gplan` (`err=1.53e-05`, `37.0 us`, `lookup=0`).
   - **Native PyTorch `DeviceMesh` + `DTensor` + `FSDP2` (`fully_shard`) + LoRA & RoCE Benchmark**: `36` FSDP2 DTensor params (`LlamaBlock ×2 + LoRA r=8`, loss `2.0536 → 1.5353`), `hbl_0` `24/24` × 100 Gbps RoCE ports (`dmabuf_mr=True`, `1.10 GB/s` 2-rank TCP-ring busbw).
   - **Native Hardware FP8_143 MME GEMM & 3D Interleaved MRoPE**: `torch.gaudi_open.gemm_fp8_mme` (`cos=0.999673`) & `torch.gaudi_open.mrope_3d` (exact pass-through tail `0.0`).
+  - **Triton-to-TPC v0.7 (`tl.dot` 4-DCORE MME, `for`-Loop Tiling & `@triton_tpc.autotune`, `lookup=0`)**: `for`-loop tiled reduce (`err=0.0e+00`), tiled online-softmax (`err=7.5e-09`), Python-authored Triton FlashAttention-2 (`tl.dot` + causal `tl.softmax` + `tl.dot` in 1 `.gplan`, **`cos=0.999999`**, `132.1 us`), Triton Fused SwiGLU-MLP (3× `tl.dot` + SiLU*Up in 1 `.gplan`, **`cos=0.999995`**, `40.8 us`), and `@triton_tpc.autotune` (`best={'BLOCK_K': 256}`, `27.9 us`).
+  - **RoCE Verbs GPUDirect Probe & 8-Rank Scaling**: `torch.gaudi_open.roce_probe_verbs()` (`hbl_0` `24/24` active ports, `2,400 Gbps`), 8-rank Ring `AllReduce` + `Broadcast`, and `benchmarks/bench_fsdp2_roce.py` (2-rank & 8-rank + FSDP2 LoRA).
 
 ---
 
@@ -172,6 +184,10 @@ pip install --no-build-isolation --no-deps -e .
 # Run standard vLLM OpenAI API server (zero SynapseAI!)
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS=gaudi_open \
   vllm serve /path/to/Qwen3-1.7B --max-model-len 2048 --enable-prefix-caching
+
+# Or run the full-silicon Multimodal Vision & Text OpenAI server for Qwen4-35B-A3B-FP8 (MTP k=3, 0 SynapseAI!)
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m vllm_gaudi_open.serve \
+  --model /path/to/Qwen4-35B-A3B-FP8 --port 8000 --spec-k 3
 ```
 
 ### Install & Test PyTorch `PrivateUse1` (`torch.gaudi_open`)
@@ -192,16 +208,18 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tests/test_torch_gaudi_open.py
 - `GAUDI_OPEN_GPLAN_CACHE`: Set `0` to disable persistent `.gplan` decode/MTP bucketing (default `1`).
 - `GAUDI_OPEN_MTP_K`: Set `1`–`4` to enable lossless MTP speculative verification in `vllm-gaudi-open` (default `0`).
 - `GAUDI_OPEN_COMM_TRANSPORT`: Select multi-card collective transport (`auto`, `shm`, `tcp`, `roce`).
+- `GAUDI_OPEN_ROCE_PORTS`: Number of active `hbl_0` RoCE ports to stripe RC QPs across (`1`–`24`, default `8`).
 
 ---
 
-## Roadmap (`v0.7.0`)
+## Roadmap (`v0.8.0` — Intel Gaudi2 HL-225 Focus)
 
-1. **Persistent Single-CS `.gplan` Graph Bucketing & Chunked WY-GDN Prefill** for `HybridMoEEngine` (bringing full 40-layer `Qwen4-35B-A3B-FP8` decode from `~9 tok/s` to `>45 tok/s` with zero per-step host graph emission and full `k=3` chained MTP verification).
-2. **Gaudi3 (HL-325) Hardware Backend Abstraction** (`mme_gen_g3` + 64-TPC / 8-MME support behind the same `gaudi_open.h` C ABI).
-3. **Triton-to-TPC `tl.dot` (4-DCORE MME Lowering), `for`-Loop Tiling & `@triton_tpc.autotune`** enabling full Python-authored FlashAttention and MoE kernels compiled to `.gplan`.
-4. **Zero-Copy Multi-Node RoCE Verbs GPUDirect `ibv_post_send` Data Path** on 8× HL-225 clusters for `FSDP2` / `EP=8` / `TP=8` training & serving at full 2.4 Tbps NIC bandwidth.
-5. **Multimodal OpenAI Vision Serving (`vllm serve` image/video inputs)** wiring `Qwen4VisionEncoder` + 3D MRoPE directly into vLLM V1's multimodal request scheduler.
+> **Scope Note:** `gaudi-open` targets **Intel Gaudi2 (HL-225)** exclusively; Gaudi3 (HL-325) is out of scope.
+
+1. **Multi-Node 8× HL-225 Cluster Validation & Scale-Out RoCEv2 Tuning**: end-to-end multi-node `FSDP2` / `EP=8` / `TP=8` benchmarks over externally routed 24×100 Gbps `hbl_0` switches with zero-copy GPUDirect HBM DMA-BUF `IBV_WR_RDMA_WRITE_WITH_IMM`.
+2. **Paged Continuous-Batching Multimodal Vision Scheduling**: concurrent multi-request mixed image/video/text batching inside `vllm-gaudi-open` with on-device HBM `Qwen4VisionEncoder` sharing the compiled `.gplan` engine's `/dev/accel/accelN` handle.
+3. **Triton-to-TPC Persistent SRAM Double-Buffering & Multi-Head FlashAttention Backward**: extend `@triton_tpc.jit` `tl.dot` lowering with explicit SRAM ping-pong pipelines and FP8 `tl.dot` emission.
+4. **Speculative Tree / EAGLE & Quantized W4A8/NVFP4 Full-Model Serving**: extend single-CS `.gplan` engines with NVFP4 (`E2M1` + `E4M3`) weights for 70B+ single-card serving on 96 GB HL-225.
 
 ---
 

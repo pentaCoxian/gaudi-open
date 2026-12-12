@@ -77,56 +77,59 @@ def bench_fsdp2_and_dtensor() -> None:
 
 
 def bench_multirank_collectives_and_roce() -> None:
-    print("\n=== [2] Gaudi2 RoCE NIC Telemetry & Multi-Rank Ring Collective Benchmark ===")
+    print("\n=== [2] Gaudi2 RoCE Verbs GPUDirect Stack & Multi-Rank Ring Collective Benchmark ===")
     ri = _C.roce_info()
+    vi = _C.roce_probe_verbs()
     print(
         f"  RoCE NIC: dev={ri['dev_name']} ports={ri['active_ports']}/{ri['num_ports']} "
         f"@ {ri['link_speed_gbps']} Gbps (aggregate={ri['active_ports'] * ri['link_speed_gbps']} Gbps) "
-        f"verbs={ri['verbs_available']} dmabuf_mr={ri['dmabuf_mr_supported']}"
+        f"verbs_opened={vi['verbs_opened']} routable_gid={vi['routable_gid']} "
+        f"dmabuf_mr={vi['dmabuf_mr_active']} transport={vi['transport']}"
     )
 
-    world_size = 2
-    sizes_kb = [64, 512, 4096, 16384]
-    results = {}
+    for world_size, base_port in [(2, 29660), (8, 29680)]:
+        sizes_kb = [64, 512, 4096] if world_size == 8 else [64, 512, 4096, 16384]
+        results = {}
 
-    def worker(rank: int):
-        pg = ProcessGroupGaudiOpen(
-            store=None,
-            rank=rank,
-            size=world_size,
-            transport="tcp",
-            group_name="bench_roce_ring",
-            master_addr="127.0.0.1",
-            master_port=29660,
-            max_bytes=32 * 1024 * 1024,
-        )
-        for kb in sizes_kb:
-            n = (kb * 1024) // 4
-            t = torch.full((n,), float(rank + 1), dtype=torch.float32, device="gaudi_open")
-            pg.allreduce([t])  # warmup + DMA-BUF registration
+        def worker(rank: int):
+            pg = ProcessGroupGaudiOpen(
+                store=None,
+                rank=rank,
+                size=world_size,
+                transport="roce",
+                group_name=f"bench_roce_ring_{world_size}",
+                master_addr="127.0.0.1",
+                master_port=base_port,
+                max_bytes=32 * 1024 * 1024,
+            )
+            for kb in sizes_kb:
+                n = (kb * 1024) // 4
+                t = torch.full((n,), float(rank + 1), dtype=torch.float32, device="gaudi_open")
+                pg.allreduce([t])  # warmup + DMA-BUF registration
+                pg.barrier()
+                iters = 6 if (world_size == 8 or kb >= 4096) else 10
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    pg.allreduce([t])
+                el = (time.perf_counter() - t0) / iters
+                if rank == 0:
+                    algbw = (kb * 1024) / el / 1e9
+                    busbw = algbw * 2.0 * (world_size - 1) / world_size
+                    results[kb] = (el * 1000.0, algbw, busbw, pg.stats())
             pg.barrier()
-            iters = 10 if kb <= 4096 else 4
-            t0 = time.perf_counter()
-            for _ in range(iters):
-                pg.allreduce([t])
-            el = (time.perf_counter() - t0) / iters
-            if rank == 0:
-                algbw = (kb * 1024) / el / 1e9
-                busbw = algbw * 2.0 * (world_size - 1) / world_size
-                results[kb] = (el * 1000.0, algbw, busbw, pg.stats())
-        pg.barrier()
 
-    th0 = threading.Thread(target=worker, args=(0,))
-    th1 = threading.Thread(target=worker, args=(1,))
-    th0.start(); th1.start()
-    th0.join(); th1.join()
+        ths = [threading.Thread(target=worker, args=(r,)) for r in range(world_size)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
 
-    for kb in sizes_kb:
-        ms, algbw, busbw, st = results[kb]
-        print(
-            f"  AllReduce {kb:5d} KiB (2-rank {st['transport']}, dmabuf_fd={st['dmabuf_fd']}): "
-            f"{ms:6.2f} ms | algbw={algbw:.2f} GB/s | busbw={busbw:.2f} GB/s"
-        )
+        for kb in sizes_kb:
+            ms, algbw, busbw, st = results[kb]
+            print(
+                f"  AllReduce {kb:5d} KiB ({world_size}-rank {st['transport']}, dmabuf_fd={st['dmabuf_fd']}): "
+                f"{ms:6.2f} ms | algbw={algbw:.2f} GB/s | busbw={busbw:.2f} GB/s"
+            )
     ok, bad = torch_gaudi_open.audit_zero_synapse()
     assert ok, f"Forbidden SynapseAI libs loaded: {bad}"
     print("  Zero-SynapseAI audit: 0 closed Intel libraries loaded")

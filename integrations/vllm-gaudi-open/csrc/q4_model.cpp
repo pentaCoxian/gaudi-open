@@ -60,6 +60,7 @@ enum KIdx {
 	K_GDN_REC_NORM_SPEC,
 	K_GDN_CONV_GATE_SPEC,
 	K_PLE_POST_SPEC,
+	K_REP4_BF16,
 	K_COUNT
 };
 
@@ -102,6 +103,7 @@ static const char *kKernelNames[K_COUNT] = {
 	"k_gdn_rec_norm_spec",
 	"k_gdn_conv_gate_spec",
 	"k_ple_post_spec",
+	"k_rep4_bf16",
 };
 
 #define Q4_STATE_BANKS 5 /* 1 active slot + 4 candidate post-token slots per seq for zero-copy rollback */
@@ -212,6 +214,8 @@ struct q4_engine {
 	std::unordered_map<uint64_t, std::vector<struct q4_gplan>> prefill_parta;
 	std::unordered_map<int, struct q4_gplan> mtp_plans; /* key = (B << 4) | spec_k */
 	bool use_fp8_head = false;
+	uint64_t last_xsc_va = 0;
+	std::vector<float> lm_head_ws_host;
 
 	/* Stats */
 	uint32_t last_plan_sobs;
@@ -1537,6 +1541,7 @@ int q4_engine_decode_step(q4_engine_t *e,
 
 	/* 2. Execute! */
 	double us = 0.0;
+	e->last_xsc_va = decode_sram_addrs(e->sram_va).xsc;
 	if (B <= 16) {
 		const struct q4_gplan &plan = e->decode_plans[B];
 		if (q4_gplan_exec(&e->dev, &plan, 10, &us))
@@ -1719,17 +1724,19 @@ static int run_ephemeral_plan(q4_engine_t *e, struct q4_sig final_sig,
 	return rc;
 }
 
-int q4_engine_prefill(q4_engine_t *e,
-		      int B, int L,
-		      const int64_t *tokens,
-		      const int32_t *seq_ids,
-		      int32_t *out_next_tokens,
-		      double *prefill_us_out)
+static int q4_engine_prefill_impl(q4_engine_t *e,
+				  int B, int L,
+				  const int64_t *tokens,
+				  const uint16_t *embeds_bf16,
+				  const int32_t *seq_ids,
+				  int32_t *out_next_tokens,
+				  double *prefill_us_out)
 {
 	double t0 = gd2_now();
 	const int N = B * L;
 	const int S = N * Q4_K1;
 	struct ScratchAddrs s = prefill_hbm_addrs(e);
+	e->last_xsc_va = s.xsc;
 
 	/* 1. Upload prompt inputs + host-gathered PLE codes (reset state bank to 0 for each seq) */
 	std::vector<int32_t> h_tok(N), h_pos(N), h_sid(N), h_slots(B);
@@ -1754,6 +1761,13 @@ int q4_engine_prefill(q4_engine_t *e,
 	    pdma_h2d(e, h_ple.data(),   e->io_ple_codes, h_ple.size()))
 		return -1;
 
+	/* If caller supplied pre-merged multimodal embeddings [N, 2048] BF16, upload them to s.x! */
+	const bool use_embeds = (embeds_bf16 != nullptr);
+	if (use_embeds) {
+		if (pdma_h2d(e, embeds_bf16, s.x, (size_t)N * Q4_HIDDEN * 2))
+			return -1;
+	}
+
 	struct q4_builder *b = &e->builder;
 
 	/* Fast path for small prompts (N <= 64): run ALL 40 layers in ONE single CS using TPC FP8 MoE GEMV! */
@@ -1761,11 +1775,19 @@ int q4_engine_prefill(q4_engine_t *e,
 		q4_builder_reset(b);
 		struct gd2_tpc_desc td;
 		memset(&td, 0, sizeof(td));
-		gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)N, 1, 1, 1);
-		gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
-		gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)N, 1, 1);
-		struct q4_sig sig = q4_emit_tpc(b, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)N,
-						(N >= 16) ? 1 : 0, 24, nullptr, 0);
+		struct q4_sig sig;
+		if (use_embeds) {
+			gd2_tensor_nd(&td.tensor[0], s.x,  GD2_DT_BF16, Q4_HIDDEN, (uint32_t)N, 1, 1);
+			gd2_tensor_nd(&td.tensor[1], s.Hs, GD2_DT_BF16, Q4_4H,     (uint32_t)N, 1, 1);
+			sig = q4_emit_tpc(b, e->k_va[K_REP4_BF16], &td, Q4_HIDDEN / 128, (uint32_t)N,
+					  (N >= 16) ? 1 : 0, 24, nullptr, 0);
+		} else {
+			gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)N, 1, 1, 1);
+			gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
+			gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)N, 1, 1);
+			sig = q4_emit_tpc(b, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)N,
+					  (N >= 16) ? 1 : 0, 24, nullptr, 0);
+		}
 		for (int l = 0; l < Q4_NUM_LAYERS; l++) {
 			if (l == Q4_PLE_LAYER)
 				sig = emit_ple(e, b, (uint32_t)B, (uint32_t)L, true, false, &s, sig);
@@ -1806,7 +1828,7 @@ int q4_engine_prefill(q4_engine_t *e,
 
 		double t_a_gdn = 0, t_a_attn = 0, t_cpu = 0, t_b_build = 0, t_b_fin = 0, t_b_exec = 0;
 		uint32_t last_mme_cb = 0;
-		uint64_t pkey = ((uint64_t)B << 16) | (uint64_t)L;
+		uint64_t pkey = ((uint64_t)(use_embeds ? 1 : 0) << 48) | ((uint64_t)B << 16) | (uint64_t)L;
 		/* Pre-compile & cache all 40 PartA .gplan layers for this (B, L) shape when HBM headroom permits! */
 		bool use_cached_parta = false;
 		if (e->prefill_parta.count(pkey)) {
@@ -1824,10 +1846,16 @@ int q4_engine_prefill(q4_engine_t *e,
 				struct gd2_tpc_desc td;
 				if (l == 0) {
 					memset(&td, 0, sizeof(td));
-					gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)N, 1, 1, 1);
-					gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
-					gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)N, 1, 1);
-					sig = q4_emit_tpc(pb, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)N, 1, 24, nullptr, 0);
+					if (use_embeds) {
+						gd2_tensor_nd(&td.tensor[0], s.x,  GD2_DT_BF16, Q4_HIDDEN, (uint32_t)N, 1, 1);
+						gd2_tensor_nd(&td.tensor[1], s.Hs, GD2_DT_BF16, Q4_4H,     (uint32_t)N, 1, 1);
+						sig = q4_emit_tpc(pb, e->k_va[K_REP4_BF16], &td, Q4_HIDDEN / 128, (uint32_t)N, 1, 24, nullptr, 0);
+					} else {
+						gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)N, 1, 1, 1);
+						gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
+						gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)N, 1, 1);
+						sig = q4_emit_tpc(pb, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)N, 1, 24, nullptr, 0);
+					}
 				}
 				if (l == Q4_PLE_LAYER)
 					sig = emit_ple(e, pb, (uint32_t)B, (uint32_t)L, true, false, &s, sig);
@@ -1879,10 +1907,16 @@ int q4_engine_prefill(q4_engine_t *e,
 				/* Part A: (embed on L0) -> (PLE on L1) -> Attn/GDN -> hc_m -> rsg MME -> route + fp8_rows */
 				if (l == 0) {
 					memset(&td, 0, sizeof(td));
-					gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)N, 1, 1, 1);
-					gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
-					gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)N, 1, 1);
-					sig = q4_emit_tpc(b, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)N, 1, 24, nullptr, 0);
+					if (use_embeds) {
+						gd2_tensor_nd(&td.tensor[0], s.x,  GD2_DT_BF16, Q4_HIDDEN, (uint32_t)N, 1, 1);
+						gd2_tensor_nd(&td.tensor[1], s.Hs, GD2_DT_BF16, Q4_4H,     (uint32_t)N, 1, 1);
+						sig = q4_emit_tpc(b, e->k_va[K_REP4_BF16], &td, Q4_HIDDEN / 128, (uint32_t)N, 1, 24, nullptr, 0);
+					} else {
+						gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)N, 1, 1, 1);
+						gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
+						gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)N, 1, 1);
+						sig = q4_emit_tpc(b, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)N, 1, 24, nullptr, 0);
+					}
 				}
 				if (l == Q4_PLE_LAYER)
 					sig = emit_ple(e, b, (uint32_t)B, (uint32_t)L, true, false, &s, sig);
@@ -2063,6 +2097,104 @@ int q4_engine_prefill(q4_engine_t *e,
 	return 0;
 }
 
+int q4_engine_prefill(q4_engine_t *e,
+		      int B, int L,
+		      const int64_t *tokens,
+		      const int32_t *seq_ids,
+		      int32_t *out_next_tokens,
+		      double *prefill_us_out)
+{
+	return q4_engine_prefill_impl(e, B, L, tokens, nullptr, seq_ids, out_next_tokens, prefill_us_out);
+}
+
+int q4_engine_prefill_embeds(q4_engine_t *e,
+			     int B, int L,
+			     const uint16_t *embeds_bf16,
+			     const int64_t *ple_tokens,
+			     const int32_t *seq_ids,
+			     int32_t *out_next_tokens,
+			     double *prefill_us_out)
+{
+	if (!e || !embeds_bf16 || !ple_tokens || B <= 0 || L <= 0) return -1;
+	return q4_engine_prefill_impl(e, B, L, ple_tokens, embeds_bf16, seq_ids, out_next_tokens, prefill_us_out);
+}
+
+int q4_engine_get_embed_rows(q4_engine_t *e,
+			     const int64_t *token_ids,
+			     int N,
+			     uint16_t *out_bf16)
+{
+	if (!e || !token_ids || !out_bf16 || N <= 0) return -1;
+	struct ScratchAddrs s = prefill_hbm_addrs(e);
+	struct q4_builder *b = &e->builder;
+	const int max_chunk = 512;
+	std::vector<int32_t> h_tok(max_chunk);
+	std::vector<uint16_t> h_hs((size_t)max_chunk * Q4_4H);
+
+	for (int off = 0; off < N; off += max_chunk) {
+		int cur = (N - off < max_chunk) ? (N - off) : max_chunk;
+		for (int i = 0; i < cur; i++) h_tok[i] = (int32_t)token_ids[off + i];
+		if (pdma_h2d(e, h_tok.data(), e->io_tok_ids, (size_t)cur * 4)) return -1;
+
+		q4_builder_reset(b);
+		struct gd2_tpc_desc td;
+		memset(&td, 0, sizeof(td));
+		gd2_tensor_nd(&td.tensor[0], e->io_tok_ids,     GD2_DT_INT32, (uint32_t)cur, 1, 1, 1);
+		gd2_tensor_nd(&td.tensor[1], e->w.embed_tokens, GD2_DT_BF16,  Q4_HIDDEN, Q4_VOCAB, 1, 1);
+		gd2_tensor_nd(&td.tensor[2], s.Hs,              GD2_DT_BF16,  Q4_4H, (uint32_t)cur, 1, 1);
+		struct q4_sig sig = q4_emit_tpc(b, e->k_va[K_EMBED_REP4], &td, Q4_HIDDEN / 128, (uint32_t)cur,
+						(cur >= 16) ? 1 : 0, 24, nullptr, 0);
+		if (run_ephemeral_plan(e, sig)) return -2;
+		if (pdma_d2h(e, s.Hs, h_hs.data(), (size_t)cur * Q4_4H * 2)) return -3;
+		for (int i = 0; i < cur; i++) {
+			memcpy(out_bf16 + (size_t)(off + i) * Q4_HIDDEN,
+			       h_hs.data() + (size_t)i * Q4_4H,
+			       (size_t)Q4_HIDDEN * 2);
+		}
+	}
+	return 0;
+}
+
+int q4_engine_get_last_logits_f32(q4_engine_t *e, int B, float *out_f32)
+{
+	if (!e || !out_f32 || B <= 0 || B > 32) return -1;
+	const uint64_t logits_va = e->sram_va + 0x1000000ull;
+	std::vector<uint16_t> h_bf16((size_t)B * Q4_VOCAB);
+	if (pdma_d2h(e, logits_va, h_bf16.data(), h_bf16.size() * 2)) return -2;
+
+	if (e->use_fp8_head && e->w.mtp.lm_head_w8 && e->w.mtp.lm_head_ws_eo) {
+		if (e->lm_head_ws_host.empty()) {
+			std::vector<float> eo(Q4_VOCAB);
+			if (pdma_d2h(e, e->w.mtp.lm_head_ws_eo, eo.data(), (size_t)Q4_VOCAB * 4)) return -3;
+			e->lm_head_ws_host.resize(Q4_VOCAB);
+			for (int blk = 0; blk < Q4_VOCAB / 128; blk++) {
+				const float *src = eo.data() + blk * 128;
+				float *dst = e->lm_head_ws_host.data() + blk * 128;
+				for (int j = 0; j < 64; j++) {
+					dst[2 * j]     = src[j];
+					dst[2 * j + 1] = src[64 + j];
+				}
+			}
+		}
+		std::vector<float> h_xsc((size_t)B, 1.0f);
+		if (e->last_xsc_va) {
+			if (pdma_d2h(e, e->last_xsc_va, h_xsc.data(), (size_t)B * 4)) return -4;
+		}
+		const float *ws = e->lm_head_ws_host.data();
+		for (int b = 0; b < B; b++) {
+			float xs = h_xsc[(size_t)b];
+			const uint16_t *row_in = h_bf16.data() + (size_t)b * Q4_VOCAB;
+			float *row_out = out_f32 + (size_t)b * Q4_VOCAB;
+			for (int v = 0; v < Q4_VOCAB; v++) {
+				row_out[v] = bf16_to_f32(row_in[v]) * ws[v] * xs;
+			}
+		}
+	} else {
+		for (size_t i = 0; i < h_bf16.size(); i++) out_f32[i] = bf16_to_f32(h_bf16[i]);
+	}
+	return 0;
+}
+
 int q4_engine_debug_layer0(q4_engine_t *e, int L, const int64_t *tokens, float *out_hs_l0_f32)
 {
 	struct ScratchAddrs s = prefill_hbm_addrs(e);
@@ -2231,20 +2363,21 @@ double q4_engine_compile_mtp(q4_engine_t *e, int B, int spec_k)
 	return ms;
 }
 
-int q4_engine_prefill_mtp(q4_engine_t *e,
-			  int B, int L, int spec_k,
-			  const int64_t *tokens,
-			  const int32_t *seq_ids,
-			  int32_t *out_next_tokens,
-			  int32_t *out_draft_tokens,
-			  double *prefill_us_out)
+static int q4_engine_prefill_mtp_impl(q4_engine_t *e,
+				      int B, int L, int spec_k,
+				      const int64_t *tokens,
+				      const uint16_t *embeds_bf16,
+				      const int32_t *seq_ids,
+				      int32_t *out_next_tokens,
+				      int32_t *out_draft_tokens,
+				      double *prefill_us_out)
 {
 	if (!e->w.mtp.loaded || spec_k < 1 || spec_k > 3)
 		return -1;
 	double t0 = gd2_now();
 
-	/* 1. Run standard target prefill -> populates target KV/GDN/PLE caches, leaves Hs [B*L, 8192] in e->p_Hs! */
-	if (q4_engine_prefill(e, B, L, tokens, seq_ids, out_next_tokens, nullptr))
+	/* 1. Run target prefill (text or multimodal embeds) -> populates target KV/GDN/PLE caches, leaves Hs in e->p_Hs! */
+	if (q4_engine_prefill_impl(e, B, L, tokens, embeds_bf16, seq_ids, out_next_tokens, nullptr))
 		return -2;
 
 	/* 2. Prepare shifted MTP prefill token ids: [p_1, ..., p_{L-1}, t_0] per sequence + pass 2/3 positions */
@@ -2462,6 +2595,32 @@ int q4_engine_prefill_mtp(q4_engine_t *e,
 	double us = (gd2_now() - t0) * 1e6;
 	if (prefill_us_out) *prefill_us_out = us;
 	return 0;
+}
+
+int q4_engine_prefill_mtp(q4_engine_t *e,
+			  int B, int L, int spec_k,
+			  const int64_t *tokens,
+			  const int32_t *seq_ids,
+			  int32_t *out_next_tokens,
+			  int32_t *out_draft_tokens,
+			  double *prefill_us_out)
+{
+	return q4_engine_prefill_mtp_impl(e, B, L, spec_k, tokens, nullptr, seq_ids,
+					  out_next_tokens, out_draft_tokens, prefill_us_out);
+}
+
+int q4_engine_prefill_embeds_mtp(q4_engine_t *e,
+				 int B, int L, int spec_k,
+				 const uint16_t *embeds_bf16,
+				 const int64_t *ple_tokens,
+				 const int32_t *seq_ids,
+				 int32_t *out_next_tokens,
+				 int32_t *out_draft_tokens,
+				 double *prefill_us_out)
+{
+	if (!e || !embeds_bf16 || !ple_tokens || B <= 0 || L <= 0) return -1;
+	return q4_engine_prefill_mtp_impl(e, B, L, spec_k, ple_tokens, embeds_bf16, seq_ids,
+					  out_next_tokens, out_draft_tokens, prefill_us_out);
 }
 
 int q4_engine_mtp_step(q4_engine_t *e,

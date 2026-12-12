@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(gaudi-open VERSION 0.6.1 LANGUAGES C CXX)
+project(gaudi-open VERSION 0.7.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -135,6 +135,11 @@ if(GAUDI_OPEN_BUILD_TESTS)
     target_link_libraries(go_test_v06 PRIVATE gaudi_open m pthread)
     target_compile_options(go_test_v06 PRIVATE -O2 -Wall -Wextra)
     add_test(NAME go_test_v06 COMMAND go_test_v06)
+
+    add_executable(go_test_v07 tests/go_test_v07.cpp)
+    target_link_libraries(go_test_v07 PRIVATE gaudi_open m pthread)
+    target_compile_options(go_test_v07 PRIVATE -O2 -Wall -Wextra)
+    add_test(NAME go_test_v07 COMMAND go_test_v07)
 endif()
 
 # Install & package config

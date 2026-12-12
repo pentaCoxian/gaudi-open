@@ -49,6 +49,14 @@ from .compiled_hybrid import (  # noqa: E402
     audit_loaded_libs,
     chat_wrap,
 )
+from .multimodal import (  # noqa: E402
+    build_mrope_positions_3d,
+    build_multimodal_prompt_ids,
+    merge_vision_embeddings,
+    preprocess_image,
+    preprocess_video,
+)
+from .serve import MultimodalServingEngine  # noqa: E402
 
 __all__ = [
     "find_gaudi_open_lib",
@@ -56,9 +64,15 @@ __all__ = [
     "CompiledHybridLLM",
     "CompletionOutput",
     "HybridEngineStats",
+    "MultimodalServingEngine",
     "OpenTokenizer",
     "RequestOutput",
     "SamplingParams",
     "audit_loaded_libs",
+    "build_mrope_positions_3d",
+    "build_multimodal_prompt_ids",
     "chat_wrap",
+    "merge_vision_embeddings",
+    "preprocess_image",
+    "preprocess_video",
 ]

@@ -132,6 +132,7 @@ def _register_backend() -> None:
     mod.get_device_name = get_device_name
     mod.get_telemetry = get_telemetry
     mod.get_roce_info = get_roce_info
+    mod.roce_probe_verbs = roce_probe_verbs
     mod.audit_zero_synapse = audit_zero_synapse
     mod.flash_attention = flash_attention
     mod.FusedAdamW = FusedAdamW
@@ -218,6 +219,10 @@ def get_telemetry(device: int | torch.device | None = None) -> dict:
 
 def get_roce_info(device: int | torch.device | None = None) -> dict:
     return dict(_C.get_roce_info())
+
+
+def roce_probe_verbs(device: int | torch.device | None = None) -> dict:
+    return dict(_C.roce_probe_verbs())
 
 
 def audit_zero_synapse() -> tuple[bool, list[str]]:

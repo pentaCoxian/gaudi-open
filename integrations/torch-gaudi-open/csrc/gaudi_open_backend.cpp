@@ -1435,6 +1435,28 @@ struct CommGroup {
 		}
 		return d;
 	}
+	py::dict roce_info() {
+		py::dict d;
+		struct go_roce_verbs_info vi;
+		if (comm && go_comm_get_roce_info(comm, &vi) == 0) {
+			d["dev_name"] = std::string(vi.dev_name);
+			d["transport"] = std::string(vi.transport);
+			d["num_ports"] = vi.num_ports;
+			d["active_ports"] = vi.active_ports;
+			d["striped_ports"] = vi.striped_ports;
+			d["qp_count"] = vi.qp_count;
+			d["aggregate_gbps"] = vi.aggregate_gbps;
+			d["verbs_opened"] = (vi.verbs_opened != 0);
+			d["qp_init_ok"] = (vi.qp_init_ok != 0);
+			d["routable_gid"] = (vi.routable_gid != 0);
+			d["rdma_active"] = (vi.rdma_active != 0);
+			d["dmabuf_mr_active"] = (vi.dmabuf_mr_active != 0);
+			d["gpudirect_zero_copy"] = (vi.gpudirect_zero_copy != 0);
+			d["rdma_posts"] = vi.rdma_posts;
+			d["zero_copy_bytes"] = vi.zero_copy_bytes;
+		}
+		return d;
+	}
 };
 
 struct AsyncEvent {
@@ -1528,6 +1550,30 @@ PYBIND11_MODULE(_C, m) {
 			d["ports_mask"] = ri.ports_mask;
 			d["verbs_available"] = (ri.verbs_available != 0);
 			d["dmabuf_mr_supported"] = (ri.dmabuf_mr_supported != 0);
+		}
+		return d;
+	});
+	m.def("roce_probe_verbs", []() {
+		auto &r = gaudi_open_torch::rt();
+		r.ensure_init();
+		struct go_roce_verbs_info vi;
+		py::dict d;
+		if (go_roce_probe_verbs(r.dev, &vi) == 0) {
+			d["dev_name"] = std::string(vi.dev_name);
+			d["transport"] = std::string(vi.transport);
+			d["num_ports"] = vi.num_ports;
+			d["active_ports"] = vi.active_ports;
+			d["striped_ports"] = vi.striped_ports;
+			d["qp_count"] = vi.qp_count;
+			d["aggregate_gbps"] = vi.aggregate_gbps;
+			d["verbs_opened"] = (vi.verbs_opened != 0);
+			d["qp_init_ok"] = (vi.qp_init_ok != 0);
+			d["routable_gid"] = (vi.routable_gid != 0);
+			d["rdma_active"] = (vi.rdma_active != 0);
+			d["dmabuf_mr_active"] = (vi.dmabuf_mr_active != 0);
+			d["gpudirect_zero_copy"] = (vi.gpudirect_zero_copy != 0);
+			d["rdma_posts"] = vi.rdma_posts;
+			d["zero_copy_bytes"] = vi.zero_copy_bytes;
 		}
 		return d;
 	});
@@ -1654,6 +1700,7 @@ PYBIND11_MODULE(_C, m) {
 		.def("broadcast", &gaudi_open_torch::CommGroup::broadcast, py::call_guard<py::gil_scoped_release>())
 		.def("barrier", &gaudi_open_torch::CommGroup::barrier, py::call_guard<py::gil_scoped_release>())
 		.def("stats", &gaudi_open_torch::CommGroup::stats)
+		.def("roce_info", &gaudi_open_torch::CommGroup::roce_info)
 		.def("destroy", &gaudi_open_torch::CommGroup::destroy, py::call_guard<py::gil_scoped_release>());
 
 	py::class_<gaudi_open_torch::AsyncEvent, std::shared_ptr<gaudi_open_torch::AsyncEvent>>(m, "AsyncEvent")

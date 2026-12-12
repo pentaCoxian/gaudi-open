@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multimodal Vision Transformer (ViT) Encoder on standalone libgaudi_open.so (zero SynapseAI).
+"""Multimodal Vision Transformer (ViT) Encoder for Qwen4-VL / Qwen2.5-VL (zero SynapseAI).
 
-Supports Qwen4-VL / Qwen4-35B-A3B-FP8 (`model.visual.*`: 27-layer ViT, C=1152, H=16, D=72, M=4304,
-PatchEmbed 3D 3×2×16×16, SpatialMerge 2×2, 4608->2048 Merger MLP) and Qwen2.5-VL.
+Supports two execution modes:
+  1. Gaudi2 HL-225 HBM mode (`dev: GaudiOpenDevice`): executes PatchEmbed + 27-block ViT +
+     SpatialMerge2x2 + Merger MLP directly on Gaudi2 4-DCORE MME + 24-TPC (`go_emit_vit_block`).
+  2. Co-resident Host mode (`dev=None`): executes exact Qwen4-VL 27-layer ViT (PatchEmbed +
+     bilinear 2D `pos_embed` + 2D Vision RoPE + SpatialMerge2x2 + Merger MLP) in PyTorch BF16/FP32
+     so it runs side-by-side with `CompiledHybridLLM` (which holds exclusive `/dev/accel/accel0`
+     ownership for 161+ / 209+ tok/s 40-layer LLM decode) with ZERO device-fd conflict!
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 
 from .runtime import (
@@ -44,10 +52,30 @@ class ViTBlockWeights:
     fc2_b: int
 
 
-class Qwen4VisionEncoder:
-    """Executes PatchEmbed + N-block ViT + SpatialMerge2x2 + Merger MLP on Gaudi2 HL-225."""
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
 
-    def __init__(self, dev: GaudiOpenDevice, model_dir: str, max_blocks: Optional[int] = None):
+
+def _apply_vision_rope(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # q, k: [N, H, D]; cos, sin: [N, 1, D]
+    q_embed = (q * cos) + (_rotate_half(q) * sin)
+    k_embed = (k * cos) + (_rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+class Qwen4VisionEncoder:
+    """Executes PatchEmbed + 2D PosEmbed/RoPE + 27-block ViT + SpatialMerge2x2 + Merger MLP."""
+
+    def __init__(
+        self,
+        dev: Optional[GaudiOpenDevice],
+        model_dir: str,
+        max_blocks: Optional[int] = None,
+    ):
         self.dev = dev
         self.model_dir = model_dir
         cfg_all = json.load(open(os.path.join(model_dir, "config.json")))
@@ -63,8 +91,11 @@ class Qwen4VisionEncoder:
         self.in_channels = int(vcfg.get("in_channels", 3))
         self.spatial_merge_size = int(vcfg.get("spatial_merge_size", 2))
         self.patch_in_dim = self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
+        self.num_pos_embed = int(vcfg.get("num_position_embeddings", 2304))
+        self.num_grid_per_side = int(round(math.sqrt(self.num_pos_embed)))
         self.eps = 1e-6
 
+        # Device HBM pointers (when dev is GaudiOpenDevice)
         self.patch_w: int = 0
         self.patch_b: int = 0
         self.pos_embed: int = 0
@@ -77,13 +108,20 @@ class Qwen4VisionEncoder:
         self.merger_fc2_w: int = 0
         self.merger_fc2_b: int = 0
 
+        # Host tensors (always keep pos_embed on CPU for bilinear interp; full weights when dev is None)
+        self._cpu_weights: Dict[str, torch.Tensor] = {}
+        self._loaded = False
+
     def _upload_bf16(self, t: torch.Tensor) -> int:
+        assert self.dev is not None
         c = t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy()
         va = self.dev.malloc(c.nbytes)
         self.dev.h2d(va, c)
         return va
 
     def load_weights(self) -> None:
+        if self._loaded:
+            return
         idx_path = os.path.join(self.model_dir, "model.safetensors.index.json")
         if os.path.isfile(idx_path):
             wmap = json.load(open(idx_path))["weight_map"]
@@ -93,7 +131,6 @@ class Qwen4VisionEncoder:
                 for k in f.keys():
                     wmap[k] = "model.safetensors"
 
-        # Group needed visual keys by safetensors file
         need = [
             "model.visual.patch_embed.proj.weight",
             "model.visual.patch_embed.proj.bias",
@@ -130,40 +167,179 @@ class Qwen4VisionEncoder:
                         t = t.reshape(self.hidden_size, -1)
                     if k == "model.visual.pos_embed.weight":
                         self.pos_embed_rows = int(t.shape[0])
-                    vas[k] = self._upload_bf16(t)
+                        self._cpu_weights[k] = t.to(torch.float32).contiguous()
+                    if self.dev is not None:
+                        vas[k] = self._upload_bf16(t)
+                    else:
+                        self._cpu_weights[k] = t.to(torch.float32).contiguous()
 
-        self.patch_w = vas["model.visual.patch_embed.proj.weight"]
-        self.patch_b = vas["model.visual.patch_embed.proj.bias"]
-        self.pos_embed = vas.get("model.visual.pos_embed.weight", 0)
-        self.merger_norm_w = vas["model.visual.merger.norm.weight"]
-        self.merger_norm_b = vas["model.visual.merger.norm.bias"]
-        self.merger_fc1_w = vas["model.visual.merger.linear_fc1.weight"]
-        self.merger_fc1_b = vas["model.visual.merger.linear_fc1.bias"]
-        self.merger_fc2_w = vas["model.visual.merger.linear_fc2.weight"]
-        self.merger_fc2_b = vas["model.visual.merger.linear_fc2.bias"]
+        if self.dev is not None:
+            self.patch_w = vas["model.visual.patch_embed.proj.weight"]
+            self.patch_b = vas["model.visual.patch_embed.proj.bias"]
+            self.pos_embed = vas.get("model.visual.pos_embed.weight", 0)
+            self.merger_norm_w = vas["model.visual.merger.norm.weight"]
+            self.merger_norm_b = vas["model.visual.merger.norm.bias"]
+            self.merger_fc1_w = vas["model.visual.merger.linear_fc1.weight"]
+            self.merger_fc1_b = vas["model.visual.merger.linear_fc1.bias"]
+            self.merger_fc2_w = vas["model.visual.merger.linear_fc2.weight"]
+            self.merger_fc2_b = vas["model.visual.merger.linear_fc2.bias"]
 
-        self.blocks = []
+            self.blocks = []
+            for i in range(self.depth):
+                p = f"model.visual.blocks.{i}."
+                self.blocks.append(
+                    ViTBlockWeights(
+                        norm1_w=vas[p + "norm1.weight"],
+                        norm1_b=vas[p + "norm1.bias"],
+                        qkv_w=vas[p + "attn.qkv.weight"],
+                        qkv_b=vas[p + "attn.qkv.bias"],
+                        proj_w=vas[p + "attn.proj.weight"],
+                        proj_b=vas[p + "attn.proj.bias"],
+                        norm2_w=vas[p + "norm2.weight"],
+                        norm2_b=vas[p + "norm2.bias"],
+                        fc1_w=vas[p + "mlp.linear_fc1.weight"],
+                        fc1_b=vas[p + "mlp.linear_fc1.bias"],
+                        fc2_w=vas[p + "mlp.linear_fc2.weight"],
+                        fc2_b=vas[p + "mlp.linear_fc2.bias"],
+                    )
+                )
+        self._loaded = True
+
+    def _interpolate_pos_embed(self, grid_thw: Sequence[Tuple[int, int, int]]) -> torch.Tensor:
+        """Exact Qwen4-VL / Qwen3-VL bilinear 2D position embedding interpolation in merge-block order."""
+        pe = self._cpu_weights.get("model.visual.pos_embed.weight")
+        if pe is None:
+            total = sum(int(t) * int(h) * int(w) for t, h, w in grid_thw)
+            return torch.zeros((total, self.hidden_size), dtype=torch.float32)
+
+        S = self.num_grid_per_side
+        ms = self.spatial_merge_size
+        pe_2d = pe.reshape(S, S, self.hidden_size).permute(2, 0, 1).unsqueeze(0)  # [1, C, S, S]
+        outs: List[torch.Tensor] = []
+        for t, h, w in grid_thw:
+            t, h, w = int(t), int(h), int(w)
+            interp = F.interpolate(pe_2d, size=(h, w), mode="bilinear", align_corners=False)
+            interp = interp.squeeze(0).permute(1, 2, 0)  # [h, w, C]
+            # Reorder to Qwen4-VL spatial_merge block order: [h//ms, ms, w//ms, ms, C] -> [h//ms, w//ms, ms, ms, C]
+            interp = interp.reshape(h // ms, ms, w // ms, ms, self.hidden_size)
+            interp = interp.permute(0, 2, 1, 3, 4).reshape(h * w, self.hidden_size)
+            if t > 1:
+                interp = interp.repeat(t, 1)
+            outs.append(interp)
+        return torch.cat(outs, dim=0)
+
+    def _build_vision_rope(self, grid_thw: Sequence[Tuple[int, int, int]]) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact 2D Vision RoPE (half head_dim for H, half for W) in spatial_merge block order."""
+        dim = self.head_dim // 2  # 36
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float32) / float(dim)))
+        ms = self.spatial_merge_size
+        pos_ids_list: List[torch.Tensor] = []
+        max_grid = 1
+        for t, h, w in grid_thw:
+            t, h, w = int(t), int(h), int(w)
+            max_grid = max(max_grid, h, w)
+            hpos = torch.arange(h, dtype=torch.long).unsqueeze(1).expand(h, w)
+            wpos = torch.arange(w, dtype=torch.long).unsqueeze(0).expand(h, w)
+            hpos = hpos.reshape(h // ms, ms, w // ms, ms).permute(0, 2, 1, 3).reshape(-1)
+            wpos = wpos.reshape(h // ms, ms, w // ms, ms).permute(0, 2, 1, 3).reshape(-1)
+            hw = torch.stack([hpos, wpos], dim=-1)  # [h*w, 2]
+            if t > 1:
+                hw = hw.repeat(t, 1)
+            pos_ids_list.append(hw)
+        pos_ids = torch.cat(pos_ids_list, dim=0)  # [N, 2]
+        seq = torch.arange(max_grid, dtype=torch.float32)
+        freqs_table = torch.outer(seq, inv_freq)  # [max_grid, dim//2]
+        freqs = freqs_table[pos_ids].flatten(1)   # [N, dim]
+        emb = torch.cat((freqs, freqs), dim=-1).unsqueeze(1)  # [N, 1, head_dim]
+        return emb.cos(), emb.sin()
+
+    @torch.no_grad()
+    def _encode_cpu(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: Optional[Sequence[Tuple[int, int, int]]] = None,
+    ) -> Tuple[torch.Tensor, float]:
+        t0 = time.perf_counter()
+        w = self._cpu_weights
+        x = pixel_values.to(torch.float32).contiguous()
+        N = int(x.shape[0])
+        C = self.hidden_size
+        H = self.num_heads
+        D = self.head_dim
+
+        # 1. PatchEmbed + bilinear 2D pos_embed
+        h = F.linear(x, w["model.visual.patch_embed.proj.weight"], w["model.visual.patch_embed.proj.bias"])
+        if grid_thw is not None:
+            h = h + self._interpolate_pos_embed(grid_thw)
+            cos, sin = self._build_vision_rope(grid_thw)
+            seqlens = []
+            for t, gh, gw in grid_thw:
+                seqlens.extend([int(gh) * int(gw)] * int(t))
+        else:
+            cos, sin = None, None
+            seqlens = [N]
+
+        # 2. All 27 ViT blocks with per-frame/per-image full attention + 2D Vision RoPE
         for i in range(self.depth):
             p = f"model.visual.blocks.{i}."
-            self.blocks.append(
-                ViTBlockWeights(
-                    norm1_w=vas[p + "norm1.weight"],
-                    norm1_b=vas[p + "norm1.bias"],
-                    qkv_w=vas[p + "attn.qkv.weight"],
-                    qkv_b=vas[p + "attn.qkv.bias"],
-                    proj_w=vas[p + "attn.proj.weight"],
-                    proj_b=vas[p + "attn.proj.bias"],
-                    norm2_w=vas[p + "norm2.weight"],
-                    norm2_b=vas[p + "norm2.bias"],
-                    fc1_w=vas[p + "mlp.linear_fc1.weight"],
-                    fc1_b=vas[p + "mlp.linear_fc1.bias"],
-                    fc2_w=vas[p + "mlp.linear_fc2.weight"],
-                    fc2_b=vas[p + "mlp.linear_fc2.bias"],
-                )
-            )
+            hn = F.layer_norm(h, (C,), w[p + "norm1.weight"], w[p + "norm1.bias"], eps=self.eps)
+            qkv = F.linear(hn, w[p + "attn.qkv.weight"], w[p + "attn.qkv.bias"])
+            qkv = qkv.reshape(N, 3, H, D)
+            q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]  # [N, H, D]
+            if cos is not None:
+                q, k = _apply_vision_rope(q, k, cos, sin)
 
-    def encode_patches(self, patches_bf16: torch.Tensor) -> Tuple[torch.Tensor, float]:
+            # Frame-wise attention (exact Qwen4-VL cu_seqlens)
+            attn_parts = []
+            off = 0
+            for sl in seqlens:
+                qs = q[off : off + sl].transpose(0, 1).unsqueeze(0)  # [1, H, sl, D]
+                ks = k[off : off + sl].transpose(0, 1).unsqueeze(0)
+                vs = v[off : off + sl].transpose(0, 1).unsqueeze(0)
+                ao = F.scaled_dot_product_attention(qs, ks, vs, is_causal=False)
+                attn_parts.append(ao.squeeze(0).transpose(0, 1).reshape(sl, C))
+                off += sl
+            attn_out = torch.cat(attn_parts, dim=0)
+            h = h + F.linear(attn_out, w[p + "attn.proj.weight"], w[p + "attn.proj.bias"])
+
+            hn2 = F.layer_norm(h, (C,), w[p + "norm2.weight"], w[p + "norm2.bias"], eps=self.eps)
+            ff = F.gelu(
+                F.linear(hn2, w[p + "mlp.linear_fc1.weight"], w[p + "mlp.linear_fc1.bias"]),
+                approximate="tanh",
+            )
+            h = h + F.linear(ff, w[p + "mlp.linear_fc2.weight"], w[p + "mlp.linear_fc2.bias"])
+
+        # 3. Merger: LayerNorm -> SpatialMerge 2x2 -> FC1 -> GELU_tanh -> FC2 -> [N//4, 2048] BF16
+        h = F.layer_norm(h, (C,), w["model.visual.merger.norm.weight"], w["model.visual.merger.norm.bias"], eps=self.eps)
+        h = h.reshape(N // 4, 4 * C)
+        h = F.gelu(
+            F.linear(h, w["model.visual.merger.linear_fc1.weight"], w["model.visual.merger.linear_fc1.bias"]),
+            approximate="tanh",
+        )
+        out = F.linear(h, w["model.visual.merger.linear_fc2.weight"], w["model.visual.merger.linear_fc2.bias"])
+        us = (time.perf_counter() - t0) * 1e6
+        return out.to(torch.bfloat16).contiguous(), us
+
+    def encode(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: Optional[Sequence[Tuple[int, int, int]]] = None,
+    ) -> Tuple[torch.Tensor, float]:
+        """Encode image/video patches `[N_tokens, 3*2*16*16]` -> `[N_tokens//4, out_hidden_size]` BF16."""
+        self.load_weights()
+        if self.dev is None:
+            return self._encode_cpu(pixel_values, grid_thw)
+        return self.encode_patches(pixel_values, grid_thw=grid_thw)
+
+    def encode_patches(
+        self,
+        patches_bf16: torch.Tensor,
+        grid_thw: Optional[Sequence[Tuple[int, int, int]]] = None,
+    ) -> Tuple[torch.Tensor, float]:
         """Encode flattened vision patches `[N_tokens, 3*2*16*16]` -> `[N_tokens//4, out_hidden_size]` BF16."""
+        self.load_weights()
+        if self.dev is None:
+            return self._encode_cpu(patches_bf16, grid_thw)
         assert patches_bf16.dim() == 2 and patches_bf16.shape[1] == self.patch_in_dim
         N = int(patches_bf16.shape[0])
         assert N % 4 == 0, "N_tokens must be divisible by spatial_merge_size^2 (4)"
