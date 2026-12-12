@@ -29,7 +29,7 @@
  *   srf[4] : n_kv
  *   srf[5] : B (mode 0) or block_shift = log2(block_size) (mode 1)
  *   srf[6] : mode (0=contiguous, 1=paged causal)
- *   srf[7] : kv_dt (0=F32, 1=BF16, 2=F16)
+ *   srf[7] : kv_dt (0=F32, 1=BF16, 2=F16, 3=Q8_0, 4=FP8_143)
  *   srf[8] : mask_mode (0=none, 1=F32 mask, 2=F16 mask)
  *   srf[9] : m2 (mask dim2)
  *   srf[10]: m3 (mask dim3)
@@ -39,6 +39,8 @@
  *   srf[14]: m0_bits (ALiBi)
  *   srf[15]: m1_bits (ALiBi)
  *   srf[16]: softcap_bits (float, 0 = disabled)
+ *   srf[17]: k_scale_bits (float, for kv_dt==4; 0 -> 1.0f)
+ *   srf[18]: v_scale_bits (float, for kv_dt==4; 0 -> 1.0f)
  */
 static inline float128 fa_ld_kv128(tensor t, int kv_dt, int d0, int c1, int c2, int c3, int D)
 {
@@ -47,6 +49,46 @@ static inline float128 fa_ld_kv128(tensor t, int kv_dt, int d0, int c1, int c2, 
 		r = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){d0, c1, c2, c3, 0}, t));
 	} else if (kv_dt == 2) {
 		r = v_convert_f16_to_f32_all_b(v_f16_ld_tnsr_b((int5){d0, c1, c2, c3, 0}, t));
+	} else if (kv_dt == 4) {
+		/* FP8_143 (E4M3FN) KV cache: 256-byte load -> unpack 128 linear floats [d0..d0+127] */
+		const float64 fz = (float64)0.0f;
+		const uint64 ln  = V_LANE_ID_32;
+		const uint64 shu = ((ln >> 2) & 7u) | 0x80u;
+		const uchar256 sh_div4 = *(uchar256 *)&shu;
+		const int base256 = d0 & ~255;
+		const uchar256 wb = v_u8_ld_tnsr_b((int5){base256, c1, c2, c3, 0}, t);
+		const uint64   wu = *(uint64 *)&wb;
+		const float64  f0 = go_fp8_143_to_f32_v(wu & 0xFFu);
+		const float64  f1 = go_fp8_143_to_f32_v((wu >> 8) & 0xFFu);
+		const float64  f2 = go_fp8_143_to_f32_v((wu >> 16) & 0xFFu);
+		const float64  f3 = go_fp8_143_to_f32_v((wu >> 24) & 0xFFu);
+		if ((d0 & 128) == 0) {
+			r.v1 = go_unpack_s4_lane64(
+				v_f32_mov_dual_group_all_b(f0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f1, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f2, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f3, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+				sh_div4, ln);
+			r.v2 = go_unpack_s4_lane64(
+				v_f32_mov_dual_group_all_b(f0, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f1, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f2, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f3, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+				sh_div4, ln);
+		} else {
+			r.v1 = go_unpack_s4_lane64(
+				v_f32_mov_dual_group_all_b(f0, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f1, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f2, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f3, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+				sh_div4, ln);
+			r.v2 = go_unpack_s4_lane64(
+				v_f32_mov_dual_group_all_b(f0, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f1, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f2, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+				v_f32_mov_dual_group_all_b(f3, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+				sh_div4, ln);
+		}
 	} else if (kv_dt == 3) {
 		/* Q8_0 KV cache (34 bytes per 32 elements, linear output) */
 		const int64 lane = (int64)V_LANE_ID_32;
@@ -92,17 +134,21 @@ void main(tensor Q, tensor K, tensor V, tensor Msk, tensor Aux, tensor Out,
 	  int D, int T_q, int kv_or_bs, int n_q, int n_kv, int B_or_bshift,
 	  int mode, int kv_dt, int mask_mode, int m2, int m3,
 	  int scale_bits, int max_bias_bits, int n_head_log2,
-	  int m0_bits, int m1_bits, int softcap_bits)
+	  int m0_bits, int m1_bits, int softcap_bits,
+	  int k_scale_bits, int v_scale_bits)
 {
 	const int5 start = get_index_space_offset();
 	const int5 end = start + get_index_space_size();
 	const float scale = go_u32_as_f32((unsigned int)scale_bits);
+	const float k_sc  = (kv_dt == 4 && k_scale_bits != 0) ? go_u32_as_f32((unsigned int)k_scale_bits) : 1.0f;
+	const float v_sc  = (kv_dt == 4 && v_scale_bits != 0) ? go_u32_as_f32((unsigned int)v_scale_bits) : 1.0f;
 	const float max_bias = go_u32_as_f32((unsigned int)max_bias_bits);
 	const float m0 = go_u32_as_f32((unsigned int)m0_bits);
 	const float m1 = go_u32_as_f32((unsigned int)m1_bits);
 	const float softcap = go_u32_as_f32((unsigned int)softcap_bits);
 	const float inv_softcap = (softcap > 0.0f) ? go_rcp_s(softcap) : 0.0f;
-	const float64 vscale = (float64)scale;
+	const float64 vscale = (float64)(scale * k_sc);
+	const float64 vvsc   = (float64)v_sc;
 	const int r_gqa = go_idiv(n_q, n_kv);
 	const int64 lane = (int64)V_LANE_ID_32;
 	const int has_hi = (D > 128);
@@ -202,7 +248,7 @@ void main(tensor Q, tensor K, tensor V, tensor Msk, tensor Aux, tensor Out,
 			}
 
 			const float64 safe_l = v_f32_max_b(l_cur, (float64)1e-30f);
-			const float64 inv_l = v_f32_sel_grt_f32_b(l_cur, (float64)0.0f, go_rcp(safe_l), (float64)0.0f);
+			const float64 inv_l = v_f32_sel_grt_f32_b(l_cur, (float64)0.0f, go_rcp(safe_l), (float64)0.0f) * vvsc;
 			if (use_eo) {
 				float128 eo0; eo0.v1 = o0_v1 * inv_l; eo0.v2 = o0_v2 * inv_l;
 				const float128 lin0 = go_eo_to_lin128(eo0);
@@ -242,15 +288,94 @@ void main(tensor Q, tensor K, tensor V, tensor Msk, tensor Aux, tensor Out,
 				? v_f32_sel_less_i32_b(lane + 64, D,
 					v_f32_ld_tnsr_b((int5){64, qh, t, 0, 0}, Q), (float64)0.0f)
 				: (float64)0.0f;
+			const float64 ql2 = (D > 128)
+				? v_f32_sel_less_i32_b(lane + 128, D,
+					v_f32_ld_tnsr_b((int5){128, qh, t, 0, 0}, Q), (float64)0.0f)
+				: (float64)0.0f;
+			const float64 ql3 = (D > 192)
+				? v_f32_sel_less_i32_b(lane + 192, D,
+					v_f32_ld_tnsr_b((int5){192, qh, t, 0, 0}, Q), (float64)0.0f)
+				: (float64)0.0f;
+
+			if (kv_dt == 4) {
+				/* Zero-inner-shuffle FP8_143 Paged Decode: 1x 256B load for K, 1x 256B load for V! */
+				const float64 fz = (float64)0.0f;
+				const uint64 ln  = V_LANE_ID_32;
+				const uint64 il  = ln & 7u;
+				const uint64 grp = (ln >> 3) & 1u;
+				const uint64 bsh = ((il & 1u) << 2) | 0x80u;
+				const uint64 s0u = bsh | 0u, s1u = bsh | 1u, s2u = bsh | 2u, s3u = bsh | 3u;
+				const uchar256 sh0 = *(uchar256 *)&s0u;
+				const uchar256 sh1 = *(uchar256 *)&s1u;
+				const uchar256 sh2 = *(uchar256 *)&s2u;
+				const uchar256 sh3 = *(uchar256 *)&s3u;
+				const float64 qs0 = go_pack_s4_from4(ql0, ql1, ql2, ql3, sh0, il, grp);
+				const float64 qs1 = go_pack_s4_from4(ql0, ql1, ql2, ql3, sh1, il, grp);
+				const float64 qs2 = go_pack_s4_from4(ql0, ql1, ql2, ql3, sh2, il, grp);
+				const float64 qs3 = go_pack_s4_from4(ql0, ql1, ql2, ql3, sh3, il, grp);
+
+				float64 m_cur = NEG_INF_V, l_cur = fz;
+				float64 os0 = fz, os1 = fz, os2 = fz, os3 = fz;
+				for (int bi = 0; bi < n_blks; ++bi) {
+					const int phys_blk = *(int __global *)gen_addr((int5){bi, req_slot, 0, 0, 0}, Aux);
+					int rem_tok = kv_len - (bi << blk_sh);
+					if (rem_tok > blk_sz) rem_tok = blk_sz;
+					for (int off = 0; off < rem_tok; ++off) {
+						const uchar256 kb = v_u8_ld_tnsr_b((int5){0, off, kvh, phys_blk, 0}, K);
+						const uint64   ku = *(uint64 *)&kb;
+						float64 prod = qs0 * go_fp8_143_to_f32_v(ku & 0xFFu);
+						prod = v_f32_mac_b(qs1, go_fp8_143_to_f32_v((ku >> 8) & 0xFFu), prod);
+						prod = v_f32_mac_b(qs2, go_fp8_143_to_f32_v((ku >> 16) & 0xFFu), prod);
+						prod = v_f32_mac_b(qs3, go_fp8_143_to_f32_v((ku >> 24) & 0xFFu), prod);
+						const float64 s = go_reduce_add(prod) * vscale;
+
+						const uchar256 vb = v_u8_ld_tnsr_b((int5){0, off, kvh, phys_blk, 0}, V);
+						const uint64   vu = *(uint64 *)&vb;
+						const float64 m_new = v_f32_max_b(m_cur, s);
+						const float64 alpha = go_exp(m_cur - m_new);
+						const float64 p     = go_exp(s - m_new);
+						l_cur = v_f32_mac_b(l_cur, alpha, p);
+						m_cur = m_new;
+						os0 = v_f32_mac_b(go_fp8_143_to_f32_v(vu & 0xFFu),         p, os0 * alpha);
+						os1 = v_f32_mac_b(go_fp8_143_to_f32_v((vu >> 8) & 0xFFu),  p, os1 * alpha);
+						os2 = v_f32_mac_b(go_fp8_143_to_f32_v((vu >> 16) & 0xFFu), p, os2 * alpha);
+						os3 = v_f32_mac_b(go_fp8_143_to_f32_v((vu >> 24) & 0xFFu), p, os3 * alpha);
+					}
+				}
+				const float64 inv_l = go_rcp(v_f32_max_b(l_cur, (float64)1e-30f)) * vvsc;
+				os0 = os0 * inv_l; os1 = os1 * inv_l; os2 = os2 * inv_l; os3 = os3 * inv_l;
+				const uint64 shu = ((ln >> 2) & 7u) | 0x80u;
+				const uchar256 sh_div4 = *(uchar256 *)&shu;
+				v_f32_st_tnsr((int5){0, qh, t, 0, 0}, Out, go_unpack_s4_lane64(
+					v_f32_mov_dual_group_all_b(os0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os1, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os2, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os3, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), fz),
+					sh_div4, ln));
+				if (D > 64) v_f32_st_tnsr((int5){64, qh, t, 0, 0}, Out, go_unpack_s4_lane64(
+					v_f32_mov_dual_group_all_b(os0, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os1, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os2, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os3, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz),
+					sh_div4, ln));
+				if (D > 128) v_f32_st_tnsr((int5){128, qh, t, 0, 0}, Out, go_unpack_s4_lane64(
+					v_f32_mov_dual_group_all_b(os0, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os1, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os2, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os3, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz),
+					sh_div4, ln));
+				if (D > 192) v_f32_st_tnsr((int5){192, qh, t, 0, 0}, Out, go_unpack_s4_lane64(
+					v_f32_mov_dual_group_all_b(os0, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os1, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os2, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+					v_f32_mov_dual_group_all_b(os3, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz),
+					sh_div4, ln));
+				continue;
+			}
+
 			const float128 qeo0 = go_lin128_to_eo(ql0, ql1);
 			q0_v1 = qeo0.v1; q0_v2 = qeo0.v2;
 			if (has_hi) {
-				const float64 ql2 = v_f32_sel_less_i32_b(lane + 128, D,
-					v_f32_ld_tnsr_b((int5){128, qh, t, 0, 0}, Q), (float64)0.0f);
-				const float64 ql3 = (D > 192)
-					? v_f32_sel_less_i32_b(lane + 192, D,
-						v_f32_ld_tnsr_b((int5){192, qh, t, 0, 0}, Q), (float64)0.0f)
-					: (float64)0.0f;
 				const float128 qeo1 = go_lin128_to_eo(ql2, ql3);
 				q1_v1 = qeo1.v1; q1_v2 = qeo1.v2;
 			}

@@ -30,9 +30,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -406,7 +410,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.4.0";
+	return "0.5.0";
 }
 
 GO_API const char *go_last_error(void)
@@ -1325,19 +1329,20 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 					return zero_sig;
 			}
 
-			/* 2. Pack K & V tile (BF16 HBM/Paged -> BF16 SRAM [D, B_kv, n_kv]) */
+			/* 2. Pack K & V tile (BF16 or FP8_143 HBM/Paged -> BF16 SRAM [D, B_kv, n_kv]) */
 			{
 				struct go_tpc_op op;
 				memset(&op, 0, sizeof(op));
+				enum go_dtype kv_go_dt = (cfg->kv_dt == 4) ? GO_DT_UINT8 : GO_DT_BF16;
 				if (cfg->is_paged) {
-					op.tensors[0] = go_mk_td(cfg->k_va, GO_DT_BF16, D, cfg->block_size, n_kv, cfg->num_blocks);
-					op.tensors[1] = go_mk_td(cfg->v_va, GO_DT_BF16, D, cfg->block_size, n_kv, cfg->num_blocks);
+					op.tensors[0] = go_mk_td(cfg->k_va, kv_go_dt, D, cfg->block_size, n_kv, cfg->num_blocks);
+					op.tensors[1] = go_mk_td(cfg->v_va, kv_go_dt, D, cfg->block_size, n_kv, cfg->num_blocks);
 					op.tensors[2] = go_mk_td(cfg->block_table_va, GO_DT_INT32,
 								 cfg->max_blocks_per_seq ? cfg->max_blocks_per_seq : 1u,
 								 cfg->req_idx + 1u, 1, 1);
 				} else {
-					op.tensors[0] = go_mk_td(cfg->k_va, GO_DT_BF16, D, cfg->kv_len, n_kv, 1);
-					op.tensors[1] = go_mk_td(cfg->v_va, GO_DT_BF16, D, cfg->kv_len, n_kv, 1);
+					op.tensors[0] = go_mk_td(cfg->k_va, kv_go_dt, D, cfg->kv_len, n_kv, 1);
+					op.tensors[1] = go_mk_td(cfg->v_va, kv_go_dt, D, cfg->kv_len, n_kv, 1);
 					op.tensors[2] = op.tensors[0];
 				}
 				op.tensors[3] = go_mk_td(k_tile_va, GO_DT_BF16, D, B_kv, n_kv, 1);
@@ -1349,6 +1354,9 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 				op.srf[6] = cfg->block_size;
 				op.srf[7] = cfg->block_shift;
 				op.srf[8] = cfg->req_idx;
+				op.srf[9] = (uint32_t)cfg->kv_dt;
+				op.srf[10] = (cfg->k_scale != 0.0f) ? go_f32_bits_local(cfg->k_scale) : 0u;
+				op.srf[11] = (cfg->v_scale != 0.0f) ? go_f32_bits_local(cfg->v_scale) : 0u;
 				op.grid[0] = n_kv * B_kv; op.grid[1] = 1;
 				sig = go_emit_tpc(g, k_pack, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
 			}
@@ -1928,6 +1936,647 @@ GO_API void go_comm_destroy(go_comm_t *c)
 	if (c->rank == 0 && c->world_size > 1 && !c->shm_name.empty())
 		shm_unlink(c->shm_name.c_str());
 	delete c;
+}
+
+/* ============================================================================
+ * SRAM-Tiled FlashAttention-2 Backward Pass (4-DCORE MME + 48 MiB SRAM, v0.5)
+ * ============================================================================ */
+
+GO_API go_sig_t go_emit_flash_attn_backward_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_fa2_backward_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps,
+	double *flush_us_accum)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->q_len == 0 || cfg->kv_len == 0 ||
+	    cfg->n_q_heads == 0 || cfg->n_kv_heads == 0 || cfg->head_dim == 0 ||
+	    (cfg->n_q_heads % cfg->n_kv_heads) != 0) {
+		set_last_error("invalid go_fa2_backward_cfg arguments");
+		return zero_sig;
+	}
+
+	uint64_t k_pack = go_load_kernel(dev, "go_fa2_pack_qkv");
+	uint64_t k_bwd  = go_load_kernel(dev, "go_fa2_bwd_tile");
+	uint64_t k_cpy  = go_load_kernel(dev, "go_cpy_4d");
+	uint64_t k_bin  = go_load_kernel(dev, "go_binop_f32");
+	uint64_t k_un   = go_load_kernel(dev, "go_unary_f32");
+	if (!k_pack || !k_bwd || !k_cpy || !k_bin || !k_un) return zero_sig;
+
+	const uint32_t n_q   = cfg->n_q_heads;
+	const uint32_t n_kv  = cfg->n_kv_heads;
+	const uint32_t gqa   = n_q / n_kv;
+	const uint32_t D     = cfg->head_dim;
+	const float    scale = (cfg->scale != 0.0f) ? cfg->scale : (1.0f / sqrtf((float)D));
+
+	const size_t sram_cap = (size_t)(dev->sram_end - dev->sram_base);
+	auto sram_needed = [&](uint32_t bq, uint32_t bkv) -> size_t {
+		size_t qdo_b = (size_t)n_q  * bq  * D   * 4u + 4096u; /* Q + dO BF16 */
+		size_t kv_b  = (size_t)n_kv * bkv * D   * 4u + 4096u; /* K + V BF16 */
+		size_t sd_b  = (size_t)n_q  * bq  * bkv * 8u + 4096u; /* S + dP FP32 */
+		size_t pd_b  = (size_t)n_q  * bq  * bkv * 4u + 4096u; /* P + dS BF16 */
+		size_t dq_b  = (size_t)n_q  * bq  * D   * 8u + 4096u; /* dQ_acc + tmp_dQ FP32 */
+		size_t dkv_b = (size_t)n_kv * bkv * D   * 8u + 4096u; /* tmp_dKV + cur_dKV FP32 */
+		size_t vec_b = (size_t)n_q  * bq  * 12u + (size_t)n_q * cfg->q_len * 4u + 4096u;
+		return qdo_b + kv_b + sd_b + pd_b + dq_b + dkv_b + vec_b;
+	};
+
+	uint32_t B_q  = cfg->tile_q;
+	uint32_t B_kv = cfg->tile_kv;
+	if (B_q == 0 || B_kv == 0) {
+		static const uint32_t cands[][2] = {
+			{ 128, 128 }, { 64, 128 }, { 32, 128 }
+		};
+		B_q = 32; B_kv = 128;
+		for (auto &c : cands) {
+			if (sram_needed(c[0], c[1]) <= sram_cap) {
+				B_q = c[0]; B_kv = c[1];
+				break;
+			}
+		}
+		if (cfg->q_len <= 64 && B_q > 64) B_q = 64;
+	}
+	if (B_kv < 128) B_kv = 128;
+	B_kv = (B_kv + 127u) & ~127u;
+
+	const uint32_t M_per_kv = gqa * B_q;
+	const uint32_t M_tot    = n_q * B_q;
+
+	bool use_sram = (sram_needed(B_q, B_kv) <= sram_cap);
+	auto tile_alloc = [&](size_t sz) -> uint64_t {
+		return use_sram ? go_sram_alloc(dev, sz, 256) : go_scratch_alloc(dev, sz, 256);
+	};
+	if (use_sram) go_sram_reset(dev);
+
+	uint64_t q_tile_va   = tile_alloc((size_t)M_tot * D * 2u);
+	uint64_t do_tile_va  = tile_alloc((size_t)M_tot * D * 2u);
+	uint64_t k_tile_va   = tile_alloc((size_t)n_kv * B_kv * D * 2u);
+	uint64_t v_tile_va   = tile_alloc((size_t)n_kv * B_kv * D * 2u);
+	uint64_t s_tile_va   = tile_alloc((size_t)M_tot * B_kv * 4u);
+	uint64_t dp_tile_va  = tile_alloc((size_t)M_tot * B_kv * 4u);
+	uint64_t p_tile_va   = tile_alloc((size_t)M_tot * B_kv * 2u);
+	uint64_t ds_tile_va  = tile_alloc((size_t)M_tot * B_kv * 2u);
+	uint64_t dq_acc_va   = tile_alloc((size_t)M_tot * D * 4u);
+	uint64_t dq_tmp_va   = tile_alloc((size_t)M_tot * D * 4u);
+	uint64_t dkv_tmp_va  = tile_alloc((size_t)n_kv * B_kv * D * 4u);
+	uint64_t dkv_cur_va  = tile_alloc((size_t)n_kv * B_kv * D * 4u);
+	uint64_t m_vec_va    = tile_alloc((size_t)M_tot * 4u);
+	uint64_t l_vec_va    = tile_alloc((size_t)M_tot * 4u);
+	uint64_t lse_vec_va  = tile_alloc((size_t)M_tot * 4u);
+	uint64_t D_vec_va    = tile_alloc((size_t)n_q * cfg->q_len * 4u);
+
+	if (!q_tile_va || !do_tile_va || !k_tile_va || !v_tile_va || !s_tile_va || !dp_tile_va ||
+	    !p_tile_va || !ds_tile_va || !dq_acc_va || !dq_tmp_va || !dkv_tmp_va || !dkv_cur_va ||
+	    !m_vec_va || !l_vec_va || !lse_vec_va || !D_vec_va) {
+		set_last_error("FA2 backward tile buffer allocation failed");
+		return zero_sig;
+	}
+
+	go_sig_t sig = zero_sig;
+	if (deps && n_deps > 0 && deps[0].target) sig = deps[0];
+
+	/* 0a. Zero-initialize dK and dV buffers in HBM via SCALE(0, 0) */
+	auto emit_zero_f32 = [&](uint64_t va, uint32_t ne0, uint32_t rows) {
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(va, GO_DT_FP32, ne0, rows, 1, 1);
+		op.tensors[1] = op.tensors[0];
+		op.n_tensors = 2;
+		op.srf[0] = ne0; op.srf[1] = 0u; /* SCALE */
+		op.srf[2] = 0u;  op.srf[3] = 0u;
+		op.grid[0] = rows; op.grid[1] = 1;
+		sig = go_emit_tpc(g, k_un, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
+	};
+	emit_zero_f32(cfg->dk_va, D, n_kv * cfg->kv_len);
+	emit_zero_f32(cfg->dv_va, D, n_kv * cfg->kv_len);
+
+	/* 0b. Precompute D_vec[h, q] = sum_d(O[h, q, d] * dO[h, q, d]) */
+	{
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(cfg->o_va,  GO_DT_FP32, D, cfg->q_len, n_q, 1);
+		op.tensors[1] = go_mk_td(cfg->do_va, GO_DT_FP32, D, cfg->q_len, n_q, 1);
+		op.tensors[2] = go_mk_td(D_vec_va,   GO_DT_FP32, 1, cfg->q_len, n_q, 1);
+		op.tensors[3] = op.tensors[2];
+		op.tensors[4] = op.tensors[2];
+		op.tensors[5] = op.tensors[2];
+		op.n_tensors = 6;
+		op.srf[0] = D; op.srf[1] = cfg->q_len; op.srf[2] = n_q;
+		op.srf[8] = 0u; /* mode 0 = D_i */
+		op.grid[0] = n_q * cfg->q_len; op.grid[1] = 1;
+		sig = go_emit_tpc(g, k_bwd, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
+	}
+
+	auto emit_pack_kv = [&](uint32_t kv_off) {
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(cfg->k_va, GO_DT_BF16, D, cfg->kv_len, n_kv, 1);
+		op.tensors[1] = go_mk_td(cfg->v_va, GO_DT_BF16, D, cfg->kv_len, n_kv, 1);
+		op.tensors[2] = op.tensors[0];
+		op.tensors[3] = go_mk_td(k_tile_va, GO_DT_BF16, D, B_kv, n_kv, 1);
+		op.tensors[4] = go_mk_td(v_tile_va, GO_DT_BF16, D, B_kv, n_kv, 1);
+		op.n_tensors = 5;
+		op.srf[0] = D; op.srf[1] = B_kv; op.srf[2] = kv_off; op.srf[3] = cfg->kv_len;
+		op.srf[4] = 0u; op.srf[5] = 1u; /* mode 1 = pack KV */
+		op.grid[0] = n_kv * B_kv; op.grid[1] = 1;
+		sig = go_emit_tpc(g, k_pack, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
+	};
+
+	auto emit_add_contig = [&](uint64_t a_va, uint64_t b_va, uint64_t c_va, uint32_t ne0, uint32_t rows) {
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(a_va, GO_DT_FP32, ne0, rows, 1, 1);
+		op.tensors[1] = go_mk_td(b_va, GO_DT_FP32, ne0, rows, 1, 1);
+		op.tensors[2] = go_mk_td(c_va, GO_DT_FP32, ne0, rows, 1, 1);
+		op.n_tensors = 3;
+		op.srf[0] = ne0; op.srf[1] = rows; op.srf[2] = 1; op.srf[3] = 1;
+		op.srf[4] = ne0; op.srf[5] = rows; op.srf[6] = 1; op.srf[7] = 1;
+		op.srf[8] = 0u; /* ADD */
+		op.grid[0] = rows; op.grid[1] = 1;
+		sig = go_emit_tpc(g, k_bin, &op, &sig, 1);
+	};
+
+	auto emit_slice_cpy = [&](uint64_t src_va, uint32_t src_d1_stride_rows,
+				  uint64_t dst_va, uint32_t dst_d1_stride_rows,
+				  uint32_t n_rows, uint32_t n_heads) {
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(src_va, GO_DT_FP32, D, n_rows, n_heads, 1);
+		op.tensors[0].strides[0] = 1;
+		op.tensors[0].strides[1] = D;
+		op.tensors[0].strides[2] = (uint64_t)src_d1_stride_rows * D;
+		op.tensors[0].strides[3] = (uint64_t)n_heads * src_d1_stride_rows * D;
+		op.tensors[1] = go_mk_td(dst_va, GO_DT_FP32, D, n_rows, n_heads, 1);
+		op.tensors[1].strides[0] = 1;
+		op.tensors[1].strides[1] = D;
+		op.tensors[1].strides[2] = (uint64_t)dst_d1_stride_rows * D;
+		op.tensors[1].strides[3] = (uint64_t)n_heads * dst_d1_stride_rows * D;
+		op.n_tensors = 2;
+		op.srf[0] = D; op.srf[1] = n_rows; op.srf[2] = n_heads; op.srf[3] = 1;
+		op.srf[4] = 0u; op.srf[5] = 0u; op.srf[6] = 1u;
+		op.grid[0] = n_rows * n_heads; op.grid[1] = 1;
+		sig = go_emit_tpc(g, k_cpy, &op, &sig, 1);
+	};
+
+	const uint32_t n_q_tiles = (cfg->q_len + B_q - 1u) / B_q;
+	for (uint32_t qt = 0; qt < n_q_tiles; ++qt) {
+		const uint32_t q_off   = qt * B_q;
+		const uint32_t q_valid = std::min(B_q, cfg->q_len - q_off);
+		uint32_t kv_end = cfg->kv_len;
+		if (cfg->causal) {
+			uint32_t c_end = q_off + B_q;
+			if (c_end < kv_end) kv_end = c_end;
+		}
+		if (kv_end == 0) continue;
+		const uint32_t n_kv_tiles = (kv_end + B_kv - 1u) / B_kv;
+
+		if (use_sram && sig.target && go_graph_needs_flush(g, 900u, 768u)) {
+			if (go_graph_maybe_flush(dev, g, &sig, 900u, 768u, 1, 60u, flush_us_accum) != 0)
+				return zero_sig;
+		}
+
+		/* 1. Pack Q_tile and dO_tile (FP32 head-major -> BF16 SRAM [D, gqa*B_q, n_kv]) */
+		auto emit_pack_q_or_do = [&](uint64_t src_va, uint64_t dst_va) {
+			struct go_tpc_op op;
+			memset(&op, 0, sizeof(op));
+			op.tensors[0] = go_mk_td(src_va, GO_DT_FP32, D, cfg->q_len, n_q, 1);
+			op.tensors[1] = go_mk_td(dst_va, GO_DT_BF16, D, M_per_kv, n_kv, 1);
+			op.tensors[2] = op.tensors[1];
+			op.tensors[3] = op.tensors[1];
+			op.tensors[4] = op.tensors[1];
+			op.n_tensors = 5;
+			op.srf[0] = D; op.srf[1] = B_q; op.srf[2] = gqa; op.srf[3] = q_off;
+			op.srf[4] = cfg->q_len; op.srf[5] = 0u; op.srf[6] = 1u; /* head-major */
+			op.grid[0] = M_tot; op.grid[1] = 1;
+			sig = go_emit_tpc(g, k_pack, &op, sig.target ? &sig : NULL, sig.target ? 1 : 0);
+		};
+		emit_pack_q_or_do(cfg->q_va,  q_tile_va);
+		emit_pack_q_or_do(cfg->do_va, do_tile_va);
+
+		/* 2. Pass A: Compute exact global LSE[r] across all KV tiles */
+		for (uint32_t kt = 0; kt < n_kv_tiles; ++kt) {
+			const uint32_t kv_off = kt * B_kv;
+			emit_pack_kv(kv_off);
+
+			struct go_gemm_cfg m_s;
+			memset(&m_s, 0, sizeof(m_s));
+			m_s.M = M_per_kv; m_s.N = B_kv; m_s.K = D; m_s.batch = n_kv;
+			m_s.dt_in = GO_DT_BF16; m_s.dt_out = GO_DT_FP32;
+			m_s.trans_a = false; m_s.trans_b = true;
+			m_s.base_a = q_tile_va; m_s.base_b = k_tile_va; m_s.base_c = s_tile_va;
+			m_s.split_k = 1;
+			sig = go_emit_mme(g, &m_s, &sig, 1);
+
+			struct go_tpc_op op;
+			memset(&op, 0, sizeof(op));
+			op.tensors[0] = go_mk_td(s_tile_va,  GO_DT_FP32, B_kv, M_tot, 1, 1);
+			op.tensors[1] = go_mk_td(m_vec_va,   GO_DT_FP32, 1,    M_tot, 1, 1);
+			op.tensors[2] = go_mk_td(l_vec_va,   GO_DT_FP32, 1,    M_tot, 1, 1);
+			op.tensors[3] = go_mk_td(lse_vec_va, GO_DT_FP32, 1,    M_tot, 1, 1);
+			op.tensors[4] = op.tensors[3];
+			op.tensors[5] = op.tensors[3];
+			op.n_tensors = 6;
+			op.srf[0] = B_kv; op.srf[1] = B_q; op.srf[2] = q_off; op.srf[3] = kv_off;
+			op.srf[4] = cfg->kv_len; op.srf[5] = cfg->causal ? 1u : 0u;
+			op.srf[6] = (kt == 0u) ? 1u : 0u;
+			op.srf[7] = go_f32_bits_local(scale);
+			op.srf[8] = 1u; /* mode 1 = LSE pass */
+			op.srf[9] = (kt + 1u == n_kv_tiles) ? 1u : 0u;
+			op.grid[0] = M_tot; op.grid[1] = 1;
+			sig = go_emit_tpc(g, k_bwd, &op, &sig, 1);
+		}
+
+		/* 3. Pass B: Compute P_tile, dS_tile -> accumulate dQ, dK, dV using 4-DCORE MME! */
+		for (uint32_t kt = 0; kt < n_kv_tiles; ++kt) {
+			const uint32_t kv_off  = kt * B_kv;
+			const uint32_t k_valid = std::min(B_kv, cfg->kv_len - kv_off);
+
+			if (use_sram && sig.target && go_graph_needs_flush(g, 1000u, 820u)) {
+				if (go_graph_maybe_flush(dev, g, &sig, 1000u, 820u, 1, 60u, flush_us_accum) != 0)
+					return zero_sig;
+			}
+
+			/* If multiple KV tiles, repack K/V and recompute S_tile; single KV tile reuses SRAM directly! */
+			if (n_kv_tiles > 1u) {
+				emit_pack_kv(kv_off);
+				struct go_gemm_cfg m_s;
+				memset(&m_s, 0, sizeof(m_s));
+				m_s.M = M_per_kv; m_s.N = B_kv; m_s.K = D; m_s.batch = n_kv;
+				m_s.dt_in = GO_DT_BF16; m_s.dt_out = GO_DT_FP32;
+				m_s.trans_a = false; m_s.trans_b = true;
+				m_s.base_a = q_tile_va; m_s.base_b = k_tile_va; m_s.base_c = s_tile_va;
+				m_s.split_k = 1;
+				sig = go_emit_mme(g, &m_s, &sig, 1);
+			}
+
+			/* 3a. MME: dP_tile = dO_tile @ V_tile^T [n_kv, gqa*B_q, B_kv] */
+			{
+				struct go_gemm_cfg m_dp;
+				memset(&m_dp, 0, sizeof(m_dp));
+				m_dp.M = M_per_kv; m_dp.N = B_kv; m_dp.K = D; m_dp.batch = n_kv;
+				m_dp.dt_in = GO_DT_BF16; m_dp.dt_out = GO_DT_FP32;
+				m_dp.trans_a = false; m_dp.trans_b = true;
+				m_dp.base_a = do_tile_va; m_dp.base_b = v_tile_va; m_dp.base_c = dp_tile_va;
+				m_dp.split_k = 1;
+				sig = go_emit_mme(g, &m_dp, &sig, 1);
+			}
+
+			/* 3b. TPC go_fa2_bwd_tile(mode=2): S_tile + dP_tile -> P_tile(BF16) + dS_tile(BF16) */
+			{
+				struct go_tpc_op op;
+				memset(&op, 0, sizeof(op));
+				op.tensors[0] = go_mk_td(s_tile_va,  GO_DT_FP32, B_kv, M_tot,      1,   1);
+				op.tensors[1] = go_mk_td(dp_tile_va, GO_DT_FP32, B_kv, M_tot,      1,   1);
+				op.tensors[2] = go_mk_td(D_vec_va,   GO_DT_FP32, 1,    cfg->q_len, n_q, 1);
+				op.tensors[3] = go_mk_td(lse_vec_va, GO_DT_FP32, 1,    M_tot,      1,   1);
+				op.tensors[4] = go_mk_td(p_tile_va,  GO_DT_BF16, B_kv, M_tot,      1,   1);
+				op.tensors[5] = go_mk_td(ds_tile_va, GO_DT_BF16, B_kv, M_tot,      1,   1);
+				op.n_tensors = 6;
+				op.srf[0] = B_kv; op.srf[1] = B_q; op.srf[2] = q_off; op.srf[3] = kv_off;
+				op.srf[4] = cfg->kv_len; op.srf[5] = cfg->causal ? 1u : 0u;
+				op.srf[6] = cfg->q_len;
+				op.srf[7] = go_f32_bits_local(scale);
+				op.srf[8] = 2u; /* mode 2 = P + dS */
+				op.srf[9] = gqa;
+				op.grid[0] = M_tot; op.grid[1] = 1;
+				sig = go_emit_tpc(g, k_bwd, &op, &sig, 1);
+			}
+
+			/* 3c. MME: dQ_tile += dS_tile @ K_tile [n_kv, gqa*B_q, D] */
+			{
+				struct go_gemm_cfg m_dq;
+				memset(&m_dq, 0, sizeof(m_dq));
+				m_dq.M = M_per_kv; m_dq.N = D; m_dq.K = B_kv; m_dq.batch = n_kv;
+				m_dq.dt_in = GO_DT_BF16; m_dq.dt_out = GO_DT_FP32;
+				m_dq.trans_a = false; m_dq.trans_b = false;
+				m_dq.base_a = ds_tile_va; m_dq.base_b = k_tile_va;
+				m_dq.base_c = (kt == 0u) ? dq_acc_va : dq_tmp_va;
+				m_dq.split_k = 1;
+				sig = go_emit_mme(g, &m_dq, &sig, 1);
+				if (kt > 0u) emit_add_contig(dq_acc_va, dq_tmp_va, dq_acc_va, D, M_tot);
+			}
+
+			/* 3d. MME: dV_tile += P_tile^T @ dO_tile [n_kv, B_kv, D] (automatic GQA head reduction!) */
+			{
+				struct go_gemm_cfg m_dv;
+				memset(&m_dv, 0, sizeof(m_dv));
+				m_dv.M = B_kv; m_dv.N = D; m_dv.K = M_per_kv; m_dv.batch = n_kv;
+				m_dv.dt_in = GO_DT_BF16; m_dv.dt_out = GO_DT_FP32;
+				m_dv.trans_a = true; m_dv.trans_b = false;
+				m_dv.base_a = p_tile_va; m_dv.base_b = do_tile_va; m_dv.base_c = dkv_tmp_va;
+				m_dv.split_k = 1;
+				sig = go_emit_mme(g, &m_dv, &sig, 1);
+
+				uint64_t dv_slice_va = cfg->dv_va + (uint64_t)kv_off * D * 4ull;
+				if (qt == 0u) {
+					emit_slice_cpy(dkv_tmp_va, B_kv, dv_slice_va, cfg->kv_len, k_valid, n_kv);
+				} else {
+					emit_slice_cpy(dv_slice_va, cfg->kv_len, dkv_cur_va, k_valid, k_valid, n_kv);
+					emit_slice_cpy(dkv_tmp_va,  B_kv,        dkv_tmp_va, k_valid, k_valid, n_kv);
+					emit_add_contig(dkv_cur_va, dkv_tmp_va, dkv_cur_va, D, k_valid * n_kv);
+					emit_slice_cpy(dkv_cur_va,  k_valid,     dv_slice_va, cfg->kv_len, k_valid, n_kv);
+				}
+			}
+
+			/* 3e. MME: dK_tile += dS_tile^T @ Q_tile [n_kv, B_kv, D] (automatic GQA head reduction!) */
+			{
+				struct go_gemm_cfg m_dk;
+				memset(&m_dk, 0, sizeof(m_dk));
+				m_dk.M = B_kv; m_dk.N = D; m_dk.K = M_per_kv; m_dk.batch = n_kv;
+				m_dk.dt_in = GO_DT_BF16; m_dk.dt_out = GO_DT_FP32;
+				m_dk.trans_a = true; m_dk.trans_b = false;
+				m_dk.base_a = ds_tile_va; m_dk.base_b = q_tile_va; m_dk.base_c = dkv_tmp_va;
+				m_dk.split_k = 1;
+				sig = go_emit_mme(g, &m_dk, &sig, 1);
+
+				uint64_t dk_slice_va = cfg->dk_va + (uint64_t)kv_off * D * 4ull;
+				if (qt == 0u) {
+					emit_slice_cpy(dkv_tmp_va, B_kv, dk_slice_va, cfg->kv_len, k_valid, n_kv);
+				} else {
+					emit_slice_cpy(dk_slice_va, cfg->kv_len, dkv_cur_va, k_valid, k_valid, n_kv);
+					emit_slice_cpy(dkv_tmp_va,  B_kv,        dkv_tmp_va, k_valid, k_valid, n_kv);
+					emit_add_contig(dkv_cur_va, dkv_tmp_va, dkv_cur_va, D, k_valid * n_kv);
+					emit_slice_cpy(dkv_cur_va,  k_valid,     dk_slice_va, cfg->kv_len, k_valid, n_kv);
+				}
+			}
+		}
+
+		/* 4. Unpack dQ_acc [D, B_q, n_q] -> cfg->dq_va [D, q_len, n_q] at q_off */
+		uint64_t dq_slice_va = cfg->dq_va + (uint64_t)q_off * D * 4ull;
+		emit_slice_cpy(dq_acc_va, B_q, dq_slice_va, cfg->q_len, q_valid, n_q);
+	}
+	return sig;
+}
+
+/* ============================================================================
+ * Grouped MME FP8 Block-Scaled Prefill MoE (128x128 weight_scale_inv, v0.5)
+ * ============================================================================ */
+
+GO_API go_sig_t go_emit_moe_prefill_fp8_blk_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_moe_prefill_fp8_blk_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->M == 0 || cfg->N == 0 || cfg->K == 0) {
+		set_last_error("invalid go_moe_prefill_fp8_blk_cfg arguments");
+		return zero_sig;
+	}
+	uint64_t k_dq = go_load_kernel(dev, "go_dequant_fp8_blk_bf16");
+	if (!k_dq) return zero_sig;
+
+	const uint32_t E  = cfg->n_experts ? cfg->n_experts : 1u;
+	const uint32_t kb = (cfg->K + 127u) >> 7;
+	const uint32_t nb = (cfg->N + 127u) >> 7;
+	const size_t w_bf16_bytes = (size_t)cfg->N * (size_t)cfg->K * 2u;
+	const size_t sram_cap = (size_t)(dev->sram_end - dev->sram_base);
+	uint64_t w_bf16_va = 0;
+	if (w_bf16_bytes + 4096u <= sram_cap) {
+		go_sram_reset(dev);
+		w_bf16_va = go_sram_alloc(dev, w_bf16_bytes, 256);
+	}
+	if (!w_bf16_va) w_bf16_va = go_scratch_alloc(dev, w_bf16_bytes, 256);
+	if (!w_bf16_va) {
+		set_last_error("go_emit_moe_prefill_fp8_blk_mme temp weight alloc failed");
+		return zero_sig;
+	}
+
+	struct go_tpc_op dq;
+	memset(&dq, 0, sizeof(dq));
+	dq.tensors[0] = go_mk_td(cfg->w_fp8_va, GO_DT_UINT8, cfg->K, cfg->N, E, 1);
+	dq.tensors[1] = go_mk_td(cfg->w_sc_va,  GO_DT_FP32,  kb,     nb,     E, 1);
+	dq.tensors[2] = go_mk_td(w_bf16_va,     GO_DT_BF16,  cfg->K, cfg->N, 1, 1);
+	dq.n_tensors = 3;
+	dq.srf[0] = cfg->K;
+	dq.srf[1] = cfg->N;
+	dq.srf[2] = cfg->expert_idx;
+	dq.grid[0] = cfg->N;
+	dq.grid[1] = 1;
+	go_sig_t s = go_emit_tpc(g, k_dq, &dq, deps, n_deps);
+	if (!s.target) return zero_sig;
+
+	struct go_gemm_cfg mc;
+	memset(&mc, 0, sizeof(mc));
+	mc.M = cfg->M; mc.N = cfg->N; mc.K = cfg->K; mc.batch = 1;
+	mc.dt_in = GO_DT_BF16;
+	mc.dt_out = (cfg->dt_out == GO_DT_BF16) ? GO_DT_BF16 : GO_DT_FP32;
+	mc.trans_a = false;
+	mc.trans_b = true;
+	mc.base_a = cfg->x_bf16_va;
+	mc.base_b = w_bf16_va;
+	mc.base_c = cfg->out_va;
+	mc.split_k = 1;
+	return go_emit_mme(g, &mc, &s, 1);
+}
+
+/* ============================================================================
+ * Asynchronous Dual-Stream Compute / Comm / DMA Overlap (v0.5)
+ * ============================================================================ */
+
+struct go_event {
+	std::mutex              mu;
+	std::condition_variable cv;
+	bool                    signaled = false;
+};
+
+struct go_stream {
+	go_device_t            *dev  = nullptr;
+	enum go_stream_kind     kind = GO_STREAM_COMPUTE;
+	std::mutex              mu;
+	std::condition_variable cv_work;
+	std::condition_variable cv_idle;
+	std::deque<std::function<int(double *)>> queue;
+	std::thread             worker;
+	bool                    stop = false;
+	bool                    busy = false;
+	int                     last_rc = 0;
+	double                  last_us = 0.0;
+
+	void start() {
+		worker = std::thread([this]() {
+			while (true) {
+				std::function<int(double *)> fn;
+				{
+					std::unique_lock<std::mutex> lk(mu);
+					cv_work.wait(lk, [this]() { return stop || !queue.empty(); });
+					if (stop && queue.empty()) break;
+					fn = std::move(queue.front());
+					queue.pop_front();
+					busy = true;
+				}
+				double us = 0.0;
+				int rc = fn(&us);
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					if (rc != 0) last_rc = rc;
+					last_us = us;
+					busy = false;
+					if (queue.empty()) cv_idle.notify_all();
+				}
+			}
+		});
+	}
+
+	void enqueue(std::function<int(double *)> fn) {
+		std::lock_guard<std::mutex> lk(mu);
+		queue.push_back(std::move(fn));
+		cv_work.notify_one();
+	}
+};
+
+GO_API go_stream_t *go_stream_create(go_device_t *dev, enum go_stream_kind kind)
+{
+	if (!dev) return nullptr;
+	go_stream_t *s = new go_stream_t();
+	s->dev = dev;
+	s->kind = kind;
+	s->start();
+	return s;
+}
+
+GO_API void go_stream_destroy(go_stream_t *s)
+{
+	if (!s) return;
+	{
+		std::lock_guard<std::mutex> lk(s->mu);
+		s->stop = true;
+	}
+	s->cv_work.notify_all();
+	if (s->worker.joinable()) s->worker.join();
+	delete s;
+}
+
+GO_API go_event_t *go_event_create(void)
+{
+	return new go_event_t();
+}
+
+GO_API void go_event_destroy(go_event_t *ev)
+{
+	delete ev;
+}
+
+GO_API int go_stream_record_event(go_stream_t *s, go_event_t *ev)
+{
+	if (!s || !ev) return -1;
+	{
+		std::lock_guard<std::mutex> lk(ev->mu);
+		ev->signaled = false;
+	}
+	s->enqueue([ev](double *us) -> int {
+		if (us) *us = 0.0;
+		std::lock_guard<std::mutex> lk(ev->mu);
+		ev->signaled = true;
+		ev->cv.notify_all();
+		return 0;
+	});
+	return 0;
+}
+
+GO_API int go_stream_wait_event(go_stream_t *s, go_event_t *ev)
+{
+	if (!s || !ev) return -1;
+	s->enqueue([ev](double *us) -> int {
+		if (us) *us = 0.0;
+		std::unique_lock<std::mutex> lk(ev->mu);
+		ev->cv.wait(lk, [ev]() { return ev->signaled; });
+		return 0;
+	});
+	return 0;
+}
+
+GO_API int go_stream_submit_plan(go_stream_t *s, const go_plan_t *plan, uint32_t timeout_s)
+{
+	if (!s || !plan) return -1;
+	go_device_t *dev = s->dev;
+	s->enqueue([dev, plan, timeout_s](double *us) -> int {
+		go_fence_t *f = nullptr;
+		int rc = go_plan_exec_async(dev, plan, timeout_s ? timeout_s : 30u, &f);
+		if (rc != 0 || !f) return rc ? rc : -1;
+		rc = go_fence_wait(dev, f, timeout_s ? timeout_s : 30u, us);
+		go_fence_destroy(f);
+		return rc;
+	});
+	return 0;
+}
+
+GO_API int go_stream_submit_allreduce_f32(go_stream_t *s, go_comm_t *comm,
+					  uint64_t dst_va, uint64_t src_va, size_t count)
+{
+	if (!s || !comm) return -1;
+	go_device_t *dev = s->dev;
+	s->enqueue([dev, comm, dst_va, src_va, count](double *us) -> int {
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int rc = go_comm_allreduce_f32(comm, dev, dst_va, src_va, count);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		if (us) *us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3);
+		return rc;
+	});
+	return 0;
+}
+
+GO_API int go_stream_submit_alltoall(go_stream_t *s, go_comm_t *comm,
+				     uint64_t dst_va, uint64_t src_va, size_t bytes_per_peer)
+{
+	if (!s || !comm) return -1;
+	go_device_t *dev = s->dev;
+	s->enqueue([dev, comm, dst_va, src_va, bytes_per_peer](double *us) -> int {
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int rc = go_comm_alltoall(comm, dev, dst_va, src_va, bytes_per_peer);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		if (us) *us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3);
+		return rc;
+	});
+	return 0;
+}
+
+GO_API int go_stream_submit_pdma_h2d(go_stream_t *s, uint64_t dst_va,
+				     const void *src_host, size_t bytes)
+{
+	if (!s || !src_host) return -1;
+	go_device_t *dev = s->dev;
+	s->enqueue([dev, dst_va, src_host, bytes](double *us) -> int {
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int rc = go_memcpy_h2d(dev, dst_va, src_host, bytes);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		if (us) *us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3);
+		return rc;
+	});
+	return 0;
+}
+
+GO_API int go_stream_submit_pdma_d2h(go_stream_t *s, void *dst_host,
+				     uint64_t src_va, size_t bytes)
+{
+	if (!s || !dst_host) return -1;
+	go_device_t *dev = s->dev;
+	s->enqueue([dev, dst_host, src_va, bytes](double *us) -> int {
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int rc = go_memcpy_d2h(dev, dst_host, src_va, bytes);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		if (us) *us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3);
+		return rc;
+	});
+	return 0;
+}
+
+GO_API int go_stream_sync(go_stream_t *s, double *last_us_out)
+{
+	if (!s) return -1;
+	std::unique_lock<std::mutex> lk(s->mu);
+	s->cv_idle.wait(lk, [s]() { return !s->busy && s->queue.empty(); });
+	if (last_us_out) *last_us_out = s->last_us;
+	int rc = s->last_rc;
+	s->last_rc = 0;
+	return rc;
 }
 
 } /* extern "C" */

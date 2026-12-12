@@ -326,4 +326,98 @@ static inline float go_cos_s(float x)
 	else                return  sv;
 }
 
+/* Pure-ALU vectorized FP8_143 (E4M3FN, bias=7, max=240.0) decode & encode + 256B unpack/pack (lookup=0) */
+static inline float64 go_fp8_143_to_f32_v(uint64 b)
+{
+	const uint64 sign    = (b & 0x80u) << 24;
+	const uint64 exp4    = (b >> 3) & 0xFu;
+	const uint64 mant    = b & 0x7u;
+	const uint64 norm_u  = sign | ((exp4 + 120u) << 23) | (mant << 20);
+	const float64 norm_f = *(float64 *)&norm_u;
+	const float64 sub_m  = v_convert_u32_to_f32_b(mant) * (float64)(1.0f / 512.0f);
+	const uint64 sub_u   = (*(uint64 *)&sub_m) | sign;
+	const float64 sub_f  = *(float64 *)&sub_u;
+	return v_f32_sel_eq_u32_b(exp4, 0u, sub_f, norm_f);
+}
+
+static inline uint64 go_f32_to_fp8_143_v(float64 x)
+{
+	const float64 xc    = v_f32_max_b(v_f32_min_b(x, (float64)240.0f), (float64)(-240.0f));
+	const uint64  u     = *(uint64 *)&xc;
+	const uint64  sgn   = (u >> 24) & 0x80u;
+	const uint64  au    = u & 0x7FFFFFFFu;
+	const float64 ax    = *(float64 *)&au;
+
+	const int64   e_raw = (int64)(au >> 23) - 120;
+	const uint64  m_rnd = ((au & 0x007FFFFFu) + 0x00080000u) >> 20;
+	const int64   ovf   = v_i32_sel_grt_u32_b(m_rnd, 7u, 1, 0);
+	int64         e_n   = e_raw + ovf;
+	uint64        m_n   = v_u32_sel_grt_u32_b(m_rnd, 7u, 0u, m_rnd);
+	const uint64  is_hi = v_u32_sel_grt_i32_b(e_n, 14, 1u, 0u);
+	e_n = v_i32_sel_eq_u32_b(is_hi, 1u, 14, e_n);
+	m_n = v_u32_sel_eq_u32_b(is_hi, 1u, 7u, m_n);
+	const uint64 norm_b = (((uint64)e_n) << 3) | m_n;
+
+	const float64 sub_f = ax * (float64)512.0f + (float64)0.5f;
+	uint64        sub_b = (uint64)v_convert_f32_to_i32_b(sub_f);
+	sub_b = v_u32_sel_grt_u32_b(sub_b, 7u, 7u, sub_b);
+
+	const uint64 body = v_u32_sel_less_f32_b(ax, (float64)0.015625f, sub_b, norm_b);
+	return sgn | body;
+}
+
+/* Gather one 64-element linear slice from stride-4 decoded vectors (f0..f3) for dual-group `dg` (0..3) */
+static inline float64 go_unpack_s4_lane64(float64 g0, float64 g1, float64 g2, float64 g3,
+					  uchar256 sh_div4, uint64 ln)
+{
+	const float64 fz = (float64)0.0f;
+	const float64 p0 = v_f32_sel_less_u32_b(ln, 32u,
+		v_f32_shuffle_b(g0, sh_div4, 0, fz),
+		v_f32_shuffle_b(v_f32_mov_group_b(g0, 0xffffffff, GO_GSWAP, fz), sh_div4, 0, fz));
+	const float64 p1 = v_f32_sel_less_u32_b(ln, 32u,
+		v_f32_shuffle_b(g1, sh_div4, 0, fz),
+		v_f32_shuffle_b(v_f32_mov_group_b(g1, 0xffffffff, GO_GSWAP, fz), sh_div4, 0, fz));
+	const float64 p2 = v_f32_sel_less_u32_b(ln, 32u,
+		v_f32_shuffle_b(g2, sh_div4, 0, fz),
+		v_f32_shuffle_b(v_f32_mov_group_b(g2, 0xffffffff, GO_GSWAP, fz), sh_div4, 0, fz));
+	const float64 p3 = v_f32_sel_less_u32_b(ln, 32u,
+		v_f32_shuffle_b(g3, sh_div4, 0, fz),
+		v_f32_shuffle_b(v_f32_mov_group_b(g3, 0xffffffff, GO_GSWAP, fz), sh_div4, 0, fz));
+	const uint64 rem = ln & 3u;
+	const float64 p01 = v_f32_sel_eq_u32_b(rem, 0u, p0, p1);
+	const float64 p23 = v_f32_sel_eq_u32_b(rem, 2u, p2, p3);
+	return v_f32_sel_less_u32_b(rem, 2u, p01, p23);
+}
+
+static inline float64 go_compact_s4_one(float64 v, uchar256 sh_r, uint64 il, uint64 grp)
+{
+	const float64 fz   = (float64)0.0f;
+	const float64 v_sw = v_f32_mov_group_b(v, 0xffffffff, GO_GSWAP, fz);
+	const float64 a    = v_f32_shuffle_b(v,    sh_r, 0, fz);
+	const float64 a_sw = v_f32_shuffle_b(v_sw, sh_r, 0, fz);
+	const float64 b    = v_f32_sel_less_u32_b(il & 3u, 2u, a, a_sw);
+	const float64 d1   = v_f32_mov_dual_group_all_b(b, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), fz);
+	const float64 c01  = v_f32_sel_less_u32_b(il, 4u, b, d1);
+	const float64 d2   = v_f32_mov_dual_group_all_b(b, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), fz);
+	const float64 d3   = v_f32_mov_dual_group_all_b(b, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), fz);
+	const float64 c23g = v_f32_sel_less_u32_b(il, 4u, d2, d3);
+	const float64 c23  = v_f32_mov_group_b(c23g, 0xffffffff, GO_GSWAP, fz);
+	return v_f32_sel_eq_u32_b(grp, 0u, c01, c23);
+}
+
+static inline float64 go_pack_s4_from4(float64 x0, float64 x1, float64 x2, float64 x3,
+				       uchar256 sh_r, uint64 il, uint64 grp)
+{
+	const float64 fz = (float64)0.0f;
+	const float64 r0 = go_compact_s4_one(x0, sh_r, il, grp);
+	const float64 r1 = go_compact_s4_one(x1, sh_r, il, grp);
+	const float64 r2 = go_compact_s4_one(x2, sh_r, il, grp);
+	const float64 r3 = go_compact_s4_one(x3, sh_r, il, grp);
+	float64 out = v_f32_mov_dual_group_all_b(r0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 0, 0, 0), fz);
+	out         = v_f32_mov_dual_group_all_b(r1, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 3, 0, 0), out);
+	out         = v_f32_mov_dual_group_all_b(r2, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), out);
+	out         = v_f32_mov_dual_group_all_b(r3, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 3), out);
+	return out;
+}
+
 #endif /* OPEN_MATH_H */

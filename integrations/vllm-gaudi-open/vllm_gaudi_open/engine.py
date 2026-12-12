@@ -206,6 +206,9 @@ class _GoVllmState(ctypes.Structure):
         ("ep_size", ctypes.c_int32),
         ("ep_send_va", ctypes.c_uint64),
         ("ep_recv_va", ctypes.c_uint64),
+        ("kv_cache_dt", ctypes.c_int32),
+        ("kv_k_scale", ctypes.c_float),
+        ("kv_v_scale", ctypes.c_float),
     ]
 
 
@@ -340,6 +343,9 @@ class GaudiOpenTransformerEngine:
         ep_rank: int = 0,
         ep_size: int = 1,
         ep_comm: int = 0,
+        kv_cache_dtype: Optional[str] = None,
+        kv_scale: float = 1.0,
+        chunk_size: Optional[int] = None,
     ):
         self.dev = dev
         self.graph = dev.lib.go_graph_create(dev.handle, 0)
@@ -354,6 +360,12 @@ class GaudiOpenTransformerEngine:
         self.ep_comm = int(ep_comm) if self.ep_size > 1 else 0
         self.ep_send_va: int = 0
         self.ep_recv_va: int = 0
+        kv_dt_env = (kv_cache_dtype or os.environ.get("GAUDI_OPEN_KV_CACHE_DTYPE", "bf16")).strip().lower()
+        self.kv_cache_dt = 4 if kv_dt_env in ("fp8", "fp8_e4m3", "fp8_143") else 0
+        self.kv_k_scale = float(kv_scale)
+        self.kv_v_scale = float(kv_scale)
+        cs_env = os.environ.get("GAUDI_OPEN_CHUNK_SIZE", "0").strip()
+        self.chunk_size = int(chunk_size) if chunk_size is not None else (int(cs_env) if cs_env.isdigit() else 0)
 
         assert self.cfg.num_attention_heads % self.tp_size == 0, (
             f"num_attention_heads ({self.cfg.num_attention_heads}) must be divisible by tp_size ({self.tp_size})"
@@ -867,7 +879,8 @@ class GaudiOpenTransformerEngine:
         T = self.max_batch_tokens
         B = self.max_num_seqs
 
-        pool_layer_bytes = self.num_blocks * n_kv * self.block_size * c.head_dim * 2
+        kv_elem_bytes = 1 if self.kv_cache_dt == 4 else 2
+        pool_layer_bytes = self.num_blocks * n_kv * self.block_size * c.head_dim * kv_elem_bytes
         self.k_pool_va = [self.dev.malloc(pool_layer_bytes, 256) for _ in range(c.num_hidden_layers)]
         self.v_pool_va = [self.dev.malloc(pool_layer_bytes, 256) for _ in range(c.num_hidden_layers)]
         self.kv_cache_bytes = 2 * c.num_hidden_layers * pool_layer_bytes
@@ -977,6 +990,9 @@ class GaudiOpenTransformerEngine:
             ep_size=self.ep_size,
             ep_send_va=self.ep_send_va,
             ep_recv_va=self.ep_recv_va,
+            kv_cache_dt=self.kv_cache_dt,
+            kv_k_scale=self.kv_k_scale,
+            kv_v_scale=self.kv_v_scale,
         )
         kd = self.dev.kernels
         self._c_kernels = _GoVllmKernels(
@@ -1090,9 +1106,79 @@ class GaudiOpenTransformerEngine:
         reqs: Sequence[PagedBatchReqSpec],
         return_all_logits: bool = False,
     ) -> np.ndarray:
-        """Execute a paged batch (prefill with MME FA2, decode/MTP .gplan, TP, or Fused MoE) on Gaudi2."""
+        """Execute a paged batch (prefill with MME FA2, FP8 KV, chunked prefill, decode/MTP .gplan, TP/EP)."""
         if not reqs:
             return np.empty((0, self.cfg.vocab_size), dtype=np.float32)
+
+        # Automatic Chunked Prefill Scheduling (v0.5): keeps peak activation scratch bounded to chunk_size!
+        if self.chunk_size > 0 and (
+            sum(len(r.token_ids) for r in reqs) > self.chunk_size
+            or any(len(r.token_ids) > self.chunk_size for r in reqs)
+        ):
+            return self.execute_batch_chunked(reqs, chunk_size=self.chunk_size, return_all_logits=return_all_logits)
+
+        return self._execute_batch_single(reqs, return_all_logits=return_all_logits)
+
+    def execute_batch_chunked(
+        self,
+        reqs: Sequence[PagedBatchReqSpec],
+        chunk_size: int = 512,
+        return_all_logits: bool = False,
+    ) -> np.ndarray:
+        """Chunked Prefill Scheduler: slices long prompts into `chunk_size` chunks while preserving
+        exact causal KV accumulation and allowing mixed decode+prefill piggybacking."""
+        cs = max(1, int(chunk_size))
+        offsets = [0] * len(reqs)
+        final_logits: List[Optional[np.ndarray]] = [None] * len(reqs)
+        all_req_logits: List[List[np.ndarray]] = [[] for _ in reqs]
+        total_us = 0.0
+
+        while True:
+            chunk_reqs: List[PagedBatchReqSpec] = []
+            chunk_src_idx: List[int] = []
+            budget = cs
+            for idx, r in enumerate(reqs):
+                rem = len(r.token_ids) - offsets[idx]
+                if rem <= 0 or budget <= 0:
+                    continue
+                take = min(rem, budget)
+                chunk_reqs.append(
+                    PagedBatchReqSpec(
+                        token_ids=list(r.token_ids[offsets[idx] : offsets[idx] + take]),
+                        start_pos=r.start_pos + offsets[idx],
+                        block_ids=r.block_ids,
+                    )
+                )
+                chunk_src_idx.append(idx)
+                offsets[idx] += take
+                budget -= take
+
+            if not chunk_reqs:
+                break
+
+            sub_logits = self._execute_batch_single(chunk_reqs, return_all_logits=return_all_logits)
+            total_us += self.last_exec_us
+            if return_all_logits:
+                pos = 0
+                for ci, src_i in enumerate(chunk_src_idx):
+                    n_t = len(chunk_reqs[ci].token_ids)
+                    all_req_logits[src_i].append(sub_logits[pos : pos + n_t])
+                    pos += n_t
+            else:
+                for ci, src_i in enumerate(chunk_src_idx):
+                    if offsets[src_i] == len(reqs[src_i].token_ids):
+                        final_logits[src_i] = sub_logits[ci]
+
+        self.last_exec_us = total_us
+        if return_all_logits:
+            return np.concatenate([np.concatenate(parts, axis=0) for parts in all_req_logits], axis=0)
+        return np.stack([x for x in final_logits if x is not None], axis=0)
+
+    def _execute_batch_single(
+        self,
+        reqs: Sequence[PagedBatchReqSpec],
+        return_all_logits: bool = False,
+    ) -> np.ndarray:
 
         B = len(reqs)
         bs = self.block_size

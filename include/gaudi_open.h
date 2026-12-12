@@ -19,7 +19,7 @@ extern "C" {
 #define GO_API __attribute__((visibility("default")))
 
 #define GO_VERSION_MAJOR 0u
-#define GO_VERSION_MINOR 4u
+#define GO_VERSION_MINOR 5u
 #define GO_VERSION_PATCH 0u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
@@ -28,6 +28,8 @@ typedef struct go_graph  go_graph_t;
 typedef struct go_plan   go_plan_t;
 typedef struct go_fence  go_fence_t;
 typedef struct go_comm   go_comm_t;
+typedef struct go_stream go_stream_t;
+typedef struct go_event  go_event_t;
 
 enum go_dtype {
 	GO_DT_FP16    = 0,
@@ -253,6 +255,12 @@ struct go_fa2_prefill_cfg {
 	int      mask_mode;
 	uint64_t mask_va;
 	uint32_t mask_stride1; /* 0 -> kv_len */
+
+	/* v0.5 extensions (zero-initialized defaults remain 100% backward compatible!):
+	 *   kv_dt: 0 = BF16 [default], 4 = FP8_143 (1 byte/elem E4M3FN KV cache for 128K+ context!) */
+	int      kv_dt;
+	float    k_scale;      /* 0 -> 1.0f */
+	float    v_scale;      /* 0 -> 1.0f */
 };
 
 /* Emit MME-tiled FlashAttention-2 into `g`, using 48 MiB on-chip SRAM for Q/K/V/S/P/O tiles.
@@ -264,6 +272,92 @@ GO_API go_sig_t go_emit_flash_attn_prefill_mme(
 	const go_sig_t *deps,
 	int n_deps,
 	double *flush_us_accum);
+
+/* ============================================================================
+ * SRAM-Tiled FlashAttention-2 Backward Pass (4-DCORE MME + 48 MiB SRAM, v0.5)
+ * ============================================================================ */
+
+struct go_fa2_backward_cfg {
+	uint32_t q_len;
+	uint32_t kv_len;
+	uint32_t n_q_heads;
+	uint32_t n_kv_heads;
+	uint32_t head_dim;     /* e.g. 64, 128 */
+	float    scale;        /* 0 -> auto 1/sqrt(head_dim) */
+	bool     causal;
+	/* Head-major [n_heads, seq_len, head_dim] buffers */
+	uint64_t q_va;         /* FP32 [n_q, q_len, D] */
+	uint64_t k_va;         /* BF16 [n_kv, kv_len, D] */
+	uint64_t v_va;         /* BF16 [n_kv, kv_len, D] */
+	uint64_t o_va;         /* FP32 [n_q, q_len, D] */
+	uint64_t do_va;        /* FP32 [n_q, q_len, D] */
+	uint64_t dq_va;        /* FP32 [n_q, q_len, D] (out) */
+	uint64_t dk_va;        /* FP32 [n_kv, kv_len, D] (out, GQA-reduced!) */
+	uint64_t dv_va;        /* FP32 [n_kv, kv_len, D] (out, GQA-reduced!) */
+	uint32_t tile_q;       /* 0 = auto */
+	uint32_t tile_kv;      /* 0 = auto */
+};
+
+GO_API go_sig_t go_emit_flash_attn_backward_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_fa2_backward_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps,
+	double *flush_us_accum);
+
+/* ============================================================================
+ * Grouped MME FP8 Block-Scaled Prefill MoE Helper (128x128 weight_scale_inv, v0.5)
+ * ============================================================================ */
+
+struct go_moe_prefill_fp8_blk_cfg {
+	uint32_t M;            /* tokens routed to this expert */
+	uint32_t N;            /* output features */
+	uint32_t K;            /* input features */
+	uint32_t n_experts;    /* total experts in weight tensor (1 for 2D weight) */
+	uint32_t expert_idx;   /* active expert slice to dequant & multiply */
+	enum go_dtype dt_out;  /* GO_DT_FP32 or GO_DT_BF16 */
+	uint64_t x_bf16_va;    /* BF16 [M, K] */
+	uint64_t w_fp8_va;     /* UINT8 [n_experts, N, K] */
+	uint64_t w_sc_va;      /* FP32 [n_experts, ceil(N/128), ceil(K/128)] */
+	uint64_t out_va;       /* dt_out [M, N] */
+};
+
+/* Stream 128x128 block-scaled FP8 expert weights into 48 MiB SRAM (or HBM scratch) via
+ * go_dequant_fp8_blk_bf16 and fire 4-DCORE MME BF16 GEMM (X @ W^T). */
+GO_API go_sig_t go_emit_moe_prefill_fp8_blk_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_moe_prefill_fp8_blk_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps);
+
+/* ============================================================================
+ * Asynchronous Dual-Stream Compute / Comm / DMA Overlap (v0.5)
+ * ============================================================================ */
+
+enum go_stream_kind {
+	GO_STREAM_COMPUTE = 0, /* Asynchronous .gplan CS submission (go_plan_exec_async) */
+	GO_STREAM_COMM    = 1, /* Concurrent RoCE/TCP/SHM collective execution */
+	GO_STREAM_DMA     = 2, /* Concurrent PDMA host<->HBM KV prefetch / offload */
+};
+
+GO_API go_stream_t *go_stream_create(go_device_t *dev, enum go_stream_kind kind);
+GO_API void         go_stream_destroy(go_stream_t *stream);
+GO_API go_event_t  *go_event_create(void);
+GO_API void         go_event_destroy(go_event_t *ev);
+GO_API int          go_stream_record_event(go_stream_t *stream, go_event_t *ev);
+GO_API int          go_stream_wait_event(go_stream_t *stream, go_event_t *ev);
+GO_API int          go_stream_submit_plan(go_stream_t *stream, const go_plan_t *plan, uint32_t timeout_s);
+GO_API int          go_stream_submit_allreduce_f32(go_stream_t *stream, go_comm_t *comm,
+						   uint64_t dst_va, uint64_t src_va, size_t count);
+GO_API int          go_stream_submit_alltoall(go_stream_t *stream, go_comm_t *comm,
+					      uint64_t dst_va, uint64_t src_va, size_t bytes_per_peer);
+GO_API int          go_stream_submit_pdma_h2d(go_stream_t *stream, uint64_t dst_va,
+					      const void *src_host, size_t bytes);
+GO_API int          go_stream_submit_pdma_d2h(go_stream_t *stream, void *dst_host,
+					      uint64_t src_va, size_t bytes);
+GO_API int          go_stream_sync(go_stream_t *stream, double *last_us_out);
 
 /* ============================================================================
  * Gaudi2 RoCE Scale-Out NIC Telemetry & Multi-Transport Collectives (TP=2/4/8)

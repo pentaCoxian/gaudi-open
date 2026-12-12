@@ -1190,6 +1190,72 @@ struct PlanBuilder {
 		n_tpc++;
 	}
 
+	void emit_sdpa_backward(uint64_t q_f32_va, uint64_t k_bf16_va, uint64_t v_bf16_va,
+				uint64_t o_f32_va, uint64_t do_f32_va,
+				uint64_t dq_f32_va, uint64_t dk_f32_va, uint64_t dv_f32_va,
+				uint32_t B, uint32_t n_q, uint32_t n_kv, uint32_t S_q, uint32_t S_kv,
+				uint32_t D, float scale, bool causal) {
+		auto &r = rt();
+		const uint64_t q_b_bytes  = (uint64_t)n_q * (uint64_t)S_q * (uint64_t)D * 4ull;
+		const uint64_t kv_bf_b    = (uint64_t)n_kv * (uint64_t)S_kv * (uint64_t)D * 2ull;
+		const uint64_t kv_f32_b   = (uint64_t)n_kv * (uint64_t)S_kv * (uint64_t)D * 4ull;
+		for (uint32_t b = 0; b < B; ++b) {
+			struct go_fa2_backward_cfg bc;
+			memset(&bc, 0, sizeof(bc));
+			bc.q_len = S_q; bc.kv_len = S_kv;
+			bc.n_q_heads = n_q; bc.n_kv_heads = n_kv; bc.head_dim = D;
+			bc.scale = scale; bc.causal = causal;
+			bc.q_va  = q_f32_va  + (uint64_t)b * q_b_bytes;
+			bc.k_va  = k_bf16_va + (uint64_t)b * kv_bf_b;
+			bc.v_va  = v_bf16_va + (uint64_t)b * kv_bf_b;
+			bc.o_va  = o_f32_va  + (uint64_t)b * q_b_bytes;
+			bc.do_va = do_f32_va + (uint64_t)b * q_b_bytes;
+			bc.dq_va = dq_f32_va + (uint64_t)b * q_b_bytes;
+			bc.dk_va = dk_f32_va + (uint64_t)b * kv_f32_b;
+			bc.dv_va = dv_f32_va + (uint64_t)b * kv_f32_b;
+			sig = go_emit_flash_attn_backward_mme(
+				r.dev, g, &bc, sig.target ? &sig : nullptr, sig.target ? 1 : 0, nullptr);
+			TORCH_CHECK(sig.target != 0, "PlanBuilder emit_sdpa_backward failed: ", go_last_error());
+			n_mme += 5;
+			n_tpc += 6;
+		}
+	}
+
+	void emit_adamw_step(uint64_t param_va, uint64_t grad_va, uint64_t m_va, uint64_t v_va,
+			     uint32_t ne0, uint32_t rows, double beta1, double beta2,
+			     double step_size, double inv_sqrt_bc2, double wd_factor, double eps) {
+		auto &r = rt();
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = mk_td(param_va, GO_DT_FP32, ne0, rows);
+		op.tensors[1] = mk_td(grad_va,  GO_DT_FP32, ne0, rows);
+		op.tensors[2] = mk_td(m_va,     GO_DT_FP32, ne0, rows);
+		op.tensors[3] = mk_td(v_va,     GO_DT_FP32, ne0, rows);
+		op.n_tensors = 4;
+		op.srf[0] = ne0;
+		op.srf[1] = f32_bits((float)beta1);
+		op.srf[2] = f32_bits((float)beta2);
+		op.srf[3] = f32_bits((float)step_size);
+		op.srf[4] = f32_bits((float)inv_sqrt_bc2);
+		op.srf[5] = f32_bits((float)wd_factor);
+		op.srf[6] = f32_bits((float)eps);
+		op.grid[0] = rows; op.grid[1] = 1;
+		sig = go_emit_tpc(g, r.k_adamw_step, &op, sig.target ? &sig : nullptr, sig.target ? 1 : 0);
+		TORCH_CHECK(sig.target != 0, "PlanBuilder emit_adamw_step failed");
+		n_tpc++;
+	}
+
+	void emit_silu_backward(uint64_t grad_out_va, uint64_t x_va, uint64_t grad_in_va,
+				uint64_t tmp1_va, uint64_t tmp2_va, uint32_t ne0, uint32_t rows) {
+		/* sig = sigmoid(x); tmp2 = 1 - sig; tmp2 = x * tmp2 + 1; tmp1 = sig * tmp2; grad_in = grad_out * tmp1 */
+		emit_unary(x_va, tmp1_va, ne0, rows, 4u, 0.0f, 0.0f);       /* tmp1 = sig */
+		emit_unary(tmp1_va, tmp2_va, ne0, rows, 0u, -1.0f, 1.0f);   /* tmp2 = 1 - sig */
+		emit_binop(x_va, tmp2_va, tmp2_va, ne0, rows, ne0, rows, 2u); /* tmp2 = x * (1 - sig) */
+		emit_unary(tmp2_va, tmp2_va, ne0, rows, 0u, 1.0f, 1.0f);    /* tmp2 = 1 + x*(1 - sig) */
+		emit_binop(tmp1_va, tmp2_va, tmp1_va, ne0, rows, ne0, rows, 2u); /* tmp1 = sig * (1 + x*(1-sig)) */
+		emit_binop(grad_out_va, tmp1_va, grad_in_va, ne0, rows, ne0, rows, 2u);
+	}
+
 	std::shared_ptr<CompiledPlan> compile() {
 		TORCH_CHECK(sig.target != 0 && go_graph_error(g) == 0, "PlanBuilder has empty or invalid graph");
 		auto &r = rt();
@@ -1201,6 +1267,151 @@ struct PlanBuilder {
 		cp->n_mme = n_mme;
 		cp->n_tpc = n_tpc;
 		return cp;
+	}
+};
+
+struct CommGroup {
+	go_comm_t *comm = nullptr;
+	int rank = 0;
+	int world_size = 1;
+
+	CommGroup(const std::string &group_name, int r_idx, int ws, size_t max_bytes,
+		  const std::string &transport_str, const std::string &master_addr, int master_port, int roce_port)
+		: rank(r_idx), world_size(ws) {
+		auto &r = rt();
+		r.ensure_init();
+		struct go_comm_cfg cfg;
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.group_name = group_name.c_str();
+		cfg.rank = r_idx;
+		cfg.world_size = ws;
+		cfg.max_bytes = max_bytes ? max_bytes : (16ull * 1024ull * 1024ull);
+		if (transport_str == "shm")       cfg.transport = GO_COMM_SHM;
+		else if (transport_str == "tcp")  cfg.transport = GO_COMM_TCP;
+		else if (transport_str == "roce") cfg.transport = GO_COMM_ROCE;
+		else                              cfg.transport = GO_COMM_AUTO;
+		cfg.master_addr = master_addr.empty() ? "127.0.0.1" : master_addr.c_str();
+		cfg.master_port = master_port ? master_port : 29500;
+		cfg.roce_port   = roce_port;
+		comm = go_comm_create_ex(&cfg);
+		TORCH_CHECK(comm != nullptr, "CommGroup go_comm_create_ex failed: ", go_last_error());
+	}
+	~CommGroup() { destroy(); }
+	void destroy() {
+		if (comm) { go_comm_destroy(comm); comm = nullptr; }
+	}
+	int reg_dmabuf(const at::Tensor &t) {
+		TORCH_CHECK(comm != nullptr && t.device().type() == kDevType, "reg_dmabuf requires gaudi_open tensor");
+		auto &r = rt();
+		r.ensure_init();
+		return go_comm_reg_dmabuf(comm, r.dev, tensor_va(t), (size_t)t.nbytes());
+	}
+	void allreduce(at::Tensor t) {
+		TORCH_CHECK(comm != nullptr && t.device().type() == kDevType && t.is_contiguous(),
+			    "CommGroup.allreduce requires contiguous gaudi_open tensor");
+		auto &r = rt();
+		r.ensure_init();
+		uint64_t va = tensor_va(t);
+		int rc = 0;
+		if (t.scalar_type() == at::kFloat) {
+			rc = go_comm_allreduce_f32(comm, r.dev, va, va, (size_t)t.numel());
+		} else if (t.scalar_type() == at::kBFloat16) {
+			rc = go_comm_allreduce_bf16(comm, r.dev, va, va, (size_t)t.numel());
+		} else {
+			at::Tensor f = t.to(at::kFloat).contiguous();
+			rc = go_comm_allreduce_f32(comm, r.dev, tensor_va(f), tensor_va(f), (size_t)f.numel());
+			t.copy_(f.to(t.scalar_type()));
+		}
+		TORCH_CHECK(rc == 0, "CommGroup.allreduce failed: ", go_last_error());
+	}
+	void allgather(at::Tensor dst, const at::Tensor &src) {
+		TORCH_CHECK(comm != nullptr && dst.device().type() == kDevType && src.device().type() == kDevType,
+			    "CommGroup.allgather requires gaudi_open tensors");
+		auto &r = rt();
+		r.ensure_init();
+		at::Tensor sc = src.contiguous();
+		int rc = go_comm_allgather(comm, r.dev, tensor_va(dst), tensor_va(sc), (size_t)sc.nbytes());
+		TORCH_CHECK(rc == 0, "CommGroup.allgather failed: ", go_last_error());
+	}
+	void alltoall(at::Tensor dst, const at::Tensor &src) {
+		TORCH_CHECK(comm != nullptr && dst.device().type() == kDevType && src.device().type() == kDevType,
+			    "CommGroup.alltoall requires gaudi_open tensors");
+		auto &r = rt();
+		r.ensure_init();
+		at::Tensor sc = src.contiguous();
+		size_t bpp = (size_t)sc.nbytes() / (size_t)world_size;
+		int rc = go_comm_alltoall(comm, r.dev, tensor_va(dst), tensor_va(sc), bpp);
+		TORCH_CHECK(rc == 0, "CommGroup.alltoall failed: ", go_last_error());
+	}
+	void broadcast(at::Tensor t, int root) {
+		TORCH_CHECK(comm != nullptr && t.device().type() == kDevType && t.is_contiguous(),
+			    "CommGroup.broadcast requires contiguous gaudi_open tensor");
+		auto &r = rt();
+		r.ensure_init();
+		int rc = go_comm_broadcast(comm, r.dev, tensor_va(t), (size_t)t.nbytes(), root);
+		TORCH_CHECK(rc == 0, "CommGroup.broadcast failed: ", go_last_error());
+	}
+	void barrier() {
+		TORCH_CHECK(comm != nullptr, "CommGroup destroyed");
+		TORCH_CHECK(go_comm_barrier(comm) == 0, "CommGroup.barrier failed: ", go_last_error());
+	}
+	py::dict stats() {
+		py::dict d;
+		struct go_comm_stats st;
+		if (comm && go_comm_get_stats(comm, &st) == 0) {
+			d["transport"] = std::string(st.transport);
+			d["rdma_dev"] = std::string(st.rdma_dev);
+			d["rdma_active"] = (st.rdma_active != 0);
+			d["ring_steps"] = st.ring_steps;
+			d["ops_count"] = st.ops_count;
+			d["bytes_transferred"] = st.bytes_transferred;
+			d["dmabuf_active"] = (st.dmabuf_active != 0);
+			d["dmabuf_fd"] = st.dmabuf_fd;
+		}
+		return d;
+	}
+};
+
+struct AsyncEvent {
+	go_event_t *ev = nullptr;
+	AsyncEvent() { ev = go_event_create(); }
+	~AsyncEvent() { if (ev) { go_event_destroy(ev); ev = nullptr; } }
+};
+
+struct AsyncStream {
+	go_stream_t *s = nullptr;
+	AsyncStream(int kind) {
+		auto &r = rt();
+		r.ensure_init();
+		s = go_stream_create(r.dev, (enum go_stream_kind)kind);
+		TORCH_CHECK(s != nullptr, "AsyncStream go_stream_create failed");
+	}
+	~AsyncStream() { destroy(); }
+	void destroy() { if (s) { go_stream_destroy(s); s = nullptr; } }
+	void submit_plan(std::shared_ptr<CompiledPlan> cp, uint32_t timeout_s) {
+		TORCH_CHECK(s && cp && cp->plan, "invalid AsyncStream.submit_plan");
+		TORCH_CHECK(go_stream_submit_plan(s, cp->plan, timeout_s) == 0, "submit_plan failed");
+	}
+	void submit_allreduce(std::shared_ptr<CommGroup> cg, at::Tensor t) {
+		TORCH_CHECK(s && cg && cg->comm && t.device().type() == kDevType && t.scalar_type() == at::kFloat && t.is_contiguous(),
+			    "submit_allreduce requires contiguous FP32 gaudi_open tensor");
+		uint64_t va = tensor_va(t);
+		TORCH_CHECK(go_stream_submit_allreduce_f32(s, cg->comm, va, va, (size_t)t.numel()) == 0, "submit_allreduce failed");
+	}
+	void record_event(std::shared_ptr<AsyncEvent> ev) {
+		TORCH_CHECK(s && ev && ev->ev, "invalid record_event");
+		go_stream_record_event(s, ev->ev);
+	}
+	void wait_event(std::shared_ptr<AsyncEvent> ev) {
+		TORCH_CHECK(s && ev && ev->ev, "invalid wait_event");
+		go_stream_wait_event(s, ev->ev);
+	}
+	double synchronize() {
+		TORCH_CHECK(s != nullptr, "AsyncStream destroyed");
+		double us = 0.0;
+		int rc = go_stream_sync(s, &us);
+		TORCH_CHECK(rc == 0, "AsyncStream.synchronize failed: ", go_last_error());
+		return us;
 	}
 };
 
@@ -1312,6 +1523,86 @@ PYBIND11_MODULE(_C, m) {
 		r.tpc_calls.fetch_add(1);
 	});
 
+	m.def("flash_attn_backward_mme", [](at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor o, at::Tensor dO,
+					    bool is_causal, double scale) {
+		TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4 && o.dim() == 4 && dO.dim() == 4 &&
+			    q.device().type() == gaudi_open_torch::kDevType,
+			    "flash_attn_backward_mme expects 4D gaudi_open tensors");
+		uint32_t B = (uint32_t)q.size(0), n_q = (uint32_t)q.size(1), S_q = (uint32_t)q.size(2), D = (uint32_t)q.size(3);
+		uint32_t n_kv = (uint32_t)k.size(1), S_kv = (uint32_t)k.size(2);
+		at::Tensor q_f  = (q.scalar_type()  == at::kFloat)    ? q.contiguous()  : q.to(at::kFloat).contiguous();
+		at::Tensor k_bf = (k.scalar_type()  == at::kBFloat16) ? k.contiguous()  : k.to(at::kBFloat16).contiguous();
+		at::Tensor v_bf = (v.scalar_type()  == at::kBFloat16) ? v.contiguous()  : v.to(at::kBFloat16).contiguous();
+		at::Tensor o_f  = (o.scalar_type()  == at::kFloat)    ? o.contiguous()  : o.to(at::kFloat).contiguous();
+		at::Tensor do_f = (dO.scalar_type() == at::kFloat)    ? dO.contiguous() : dO.to(at::kFloat).contiguous();
+
+		at::Tensor dq_f = gaudi_open_torch::empty_memory_format({B, n_q, S_q, D}, at::kFloat, std::nullopt, q.device(), std::nullopt, std::nullopt);
+		at::Tensor dk_f = gaudi_open_torch::empty_memory_format({B, n_kv, S_kv, D}, at::kFloat, std::nullopt, q.device(), std::nullopt, std::nullopt);
+		at::Tensor dv_f = gaudi_open_torch::empty_memory_format({B, n_kv, S_kv, D}, at::kFloat, std::nullopt, q.device(), std::nullopt, std::nullopt);
+
+		auto &r = gaudi_open_torch::rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		go_sig_t sig{ 0, 0 };
+		const uint64_t q_b_bytes  = (uint64_t)n_q * (uint64_t)S_q * (uint64_t)D * 4ull;
+		const uint64_t kv_bf_b    = (uint64_t)n_kv * (uint64_t)S_kv * (uint64_t)D * 2ull;
+		const uint64_t kv_f32_b   = (uint64_t)n_kv * (uint64_t)S_kv * (uint64_t)D * 4ull;
+		for (uint32_t b = 0; b < B; ++b) {
+			struct go_fa2_backward_cfg bc;
+			memset(&bc, 0, sizeof(bc));
+			bc.q_len = S_q; bc.kv_len = S_kv;
+			bc.n_q_heads = n_q; bc.n_kv_heads = n_kv; bc.head_dim = D;
+			bc.scale = (float)scale; bc.causal = is_causal;
+			bc.q_va  = gaudi_open_torch::tensor_va(q_f)  + (uint64_t)b * q_b_bytes;
+			bc.k_va  = gaudi_open_torch::tensor_va(k_bf) + (uint64_t)b * kv_bf_b;
+			bc.v_va  = gaudi_open_torch::tensor_va(v_bf) + (uint64_t)b * kv_bf_b;
+			bc.o_va  = gaudi_open_torch::tensor_va(o_f)  + (uint64_t)b * q_b_bytes;
+			bc.do_va = gaudi_open_torch::tensor_va(do_f) + (uint64_t)b * q_b_bytes;
+			bc.dq_va = gaudi_open_torch::tensor_va(dq_f) + (uint64_t)b * q_b_bytes;
+			bc.dk_va = gaudi_open_torch::tensor_va(dk_f) + (uint64_t)b * kv_f32_b;
+			bc.dv_va = gaudi_open_torch::tensor_va(dv_f) + (uint64_t)b * kv_f32_b;
+			sig = go_emit_flash_attn_backward_mme(
+				r.dev, r.graph, &bc, sig.target ? &sig : nullptr, sig.target ? 1 : 0, nullptr);
+			TORCH_CHECK(sig.target != 0, "flash_attn_backward_mme emit failed: ", go_last_error());
+		}
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &sig, 1, 60, nullptr) == 0,
+			    "flash_attn_backward_mme exec failed: ", go_last_error());
+		r.mme_calls.fetch_add(5 * (uint64_t)B);
+		r.tpc_calls.fetch_add(6 * (uint64_t)B);
+		return py::make_tuple(
+			(q.scalar_type() == at::kFloat) ? dq_f : dq_f.to(q.scalar_type()),
+			(k.scalar_type() == at::kFloat) ? dk_f : dk_f.to(k.scalar_type()),
+			(v.scalar_type() == at::kFloat) ? dv_f : dv_f.to(v.scalar_type()));
+	});
+
+	py::class_<gaudi_open_torch::CommGroup, std::shared_ptr<gaudi_open_torch::CommGroup>>(m, "CommGroup")
+		.def(py::init<const std::string &, int, int, size_t, const std::string &, const std::string &, int, int>(),
+		     py::arg("group_name"), py::arg("rank"), py::arg("world_size"),
+		     py::arg("max_bytes") = 16 * 1024 * 1024, py::arg("transport") = "auto",
+		     py::arg("master_addr") = "127.0.0.1", py::arg("master_port") = 29500, py::arg("roce_port") = 0,
+		     py::call_guard<py::gil_scoped_release>())
+		.def("reg_dmabuf", &gaudi_open_torch::CommGroup::reg_dmabuf, py::call_guard<py::gil_scoped_release>())
+		.def("allreduce", &gaudi_open_torch::CommGroup::allreduce, py::call_guard<py::gil_scoped_release>())
+		.def("allgather", &gaudi_open_torch::CommGroup::allgather, py::call_guard<py::gil_scoped_release>())
+		.def("alltoall", &gaudi_open_torch::CommGroup::alltoall, py::call_guard<py::gil_scoped_release>())
+		.def("broadcast", &gaudi_open_torch::CommGroup::broadcast, py::call_guard<py::gil_scoped_release>())
+		.def("barrier", &gaudi_open_torch::CommGroup::barrier, py::call_guard<py::gil_scoped_release>())
+		.def("stats", &gaudi_open_torch::CommGroup::stats)
+		.def("destroy", &gaudi_open_torch::CommGroup::destroy, py::call_guard<py::gil_scoped_release>());
+
+	py::class_<gaudi_open_torch::AsyncEvent, std::shared_ptr<gaudi_open_torch::AsyncEvent>>(m, "AsyncEvent")
+		.def(py::init<>());
+
+	py::class_<gaudi_open_torch::AsyncStream, std::shared_ptr<gaudi_open_torch::AsyncStream>>(m, "AsyncStream")
+		.def(py::init<int>(), py::arg("kind") = 0)
+		.def("submit_plan", &gaudi_open_torch::AsyncStream::submit_plan, py::arg("plan"), py::arg("timeout_s") = 30)
+		.def("submit_allreduce", &gaudi_open_torch::AsyncStream::submit_allreduce)
+		.def("record_event", &gaudi_open_torch::AsyncStream::record_event)
+		.def("wait_event", &gaudi_open_torch::AsyncStream::wait_event)
+		.def("synchronize", &gaudi_open_torch::AsyncStream::synchronize, py::call_guard<py::gil_scoped_release>())
+		.def("destroy", &gaudi_open_torch::AsyncStream::destroy, py::call_guard<py::gil_scoped_release>());
+
 	py::class_<gaudi_open_torch::CompiledPlan, std::shared_ptr<gaudi_open_torch::CompiledPlan>>(m, "CompiledPlan")
 		.def("execute", &gaudi_open_torch::CompiledPlan::execute)
 		.def("destroy", &gaudi_open_torch::CompiledPlan::destroy)
@@ -1329,5 +1620,8 @@ PYBIND11_MODULE(_C, m) {
 		.def("emit_cast", &gaudi_open_torch::PlanBuilder::emit_cast)
 		.def("emit_rms_norm", &gaudi_open_torch::PlanBuilder::emit_rms_norm)
 		.def("emit_softmax", &gaudi_open_torch::PlanBuilder::emit_softmax)
+		.def("emit_sdpa_backward", &gaudi_open_torch::PlanBuilder::emit_sdpa_backward)
+		.def("emit_adamw_step", &gaudi_open_torch::PlanBuilder::emit_adamw_step)
+		.def("emit_silu_backward", &gaudi_open_torch::PlanBuilder::emit_silu_backward)
 		.def("compile", &gaudi_open_torch::PlanBuilder::compile);
 }

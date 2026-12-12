@@ -24,6 +24,13 @@ from .compiler import (
 )
 from .functional import FlashAttention2Function, flash_attention
 from .optim import FusedAdamW
+from .distributed import ProcessGroupGaudiOpen, create_tp_ep_mesh, register_distributed_backend
+from .train_graph import (
+    CompiledTrainingStep,
+    compile_training_step,
+    gaudi_open_train_compiler_backend,
+    register_train_backend,
+)
 
 _REGISTERED = False
 
@@ -53,6 +60,12 @@ def _register_backend() -> None:
     mod.FusedAdamW = FusedAdamW
     mod.get_compile_count = get_compile_count
     mod.get_partition_stats = get_partition_stats
+    mod.ProcessGroupGaudiOpen = ProcessGroupGaudiOpen
+    mod.create_tp_ep_mesh = create_tp_ep_mesh
+    mod.compile_training_step = compile_training_step
+    mod.CommGroup = _C.CommGroup
+    mod.AsyncStream = _C.AsyncStream
+    mod.AsyncEvent = _C.AsyncEvent
     mod._is_in_bad_fork = lambda: False
     mod.manual_seed = lambda seed: None
     mod.manual_seed_all = lambda seed: None
@@ -68,6 +81,8 @@ def _register_backend() -> None:
     except RuntimeError:
         pass
     register_dynamo_backend()
+    register_train_backend()
+    register_distributed_backend()
     _REGISTERED = True
 
 

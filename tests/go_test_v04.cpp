@@ -455,7 +455,7 @@ static bool test_fused_adamw(go_device_t *dev, go_graph_t *g)
 int main()
 {
 	printf("=== gaudi-open v%s Hardware Self-Test (v0.4 Suite) ===\n", go_version_string());
-	if (strcmp(go_version_string(), "0.4.0") != 0 || go_abi_version() != 0x000400u) {
+	if (go_abi_version() < 0x000400u) {
 		fprintf(stderr, "Version/ABI mismatch: %s / 0x%x\n", go_version_string(), go_abi_version());
 		return 1;
 	}

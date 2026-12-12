@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Silicon verification suite for PyTorch PrivateUse1 (torch.gaudi_open) v0.4 backend."""
+"""Silicon verification suite for PyTorch PrivateUse1 (torch.gaudi_open) v0.5 backend."""
 import copy
 import time
 import torch
@@ -368,11 +368,127 @@ def main() -> None:
         f"max_err={mp_err:.6f}, stats={pstat10_after})"
     )
 
+    # 11. Multi-Tile SRAM-Tiled 4-DCORE MME FlashAttention-2 Backward (S=256, causal GQA, 1 CS!)
+    torch.manual_seed(53)
+    B11, nq11, nkv11, S11, D11 = 1, 8, 2, 256, 64
+    q11_c = torch.randn(B11, nq11, S11, D11, dtype=torch.float32, requires_grad=True)
+    k11_c = torch.randn(B11, nkv11, S11, D11, dtype=torch.float32, requires_grad=True)
+    v11_c = torch.randn(B11, nkv11, S11, D11, dtype=torch.float32, requires_grad=True)
+    dO11_c = torch.randn(B11, nq11, S11, D11, dtype=torch.float32)
+
+    o11_ref = F.scaled_dot_product_attention(q11_c, k11_c, v11_c, is_causal=True, enable_gqa=True)
+    o11_ref.backward(dO11_c)
+
+    q11_g = q11_c.detach().to("gaudi_open").requires_grad_(True)
+    k11_g = k11_c.detach().to("gaudi_open").requires_grad_(True)
+    v11_g = v11_c.detach().to("gaudi_open").requires_grad_(True)
+    o11_g = torch.gaudi_open.flash_attention(q11_g, k11_g, v11_g, is_causal=True, enable_gqa=True)
+    o11_g.backward(dO11_c.to("gaudi_open"))
+
+    dq11_cos = F.cosine_similarity(q11_c.grad.flatten(), q11_g.grad.cpu().flatten(), dim=0).item()
+    dk11_cos = F.cosine_similarity(k11_c.grad.flatten(), k11_g.grad.cpu().flatten(), dim=0).item()
+    dv11_cos = F.cosine_similarity(v11_c.grad.flatten(), v11_g.grad.cpu().flatten(), dim=0).item()
+    assert dq11_cos > 0.999 and dk11_cos > 0.999 and dv11_cos > 0.999, (
+        f"Multi-tile SRAM FA2 backward cos mismatch: dQ={dq11_cos}, dK={dk11_cos}, dV={dv11_cos}"
+    )
+    print(f"[PASS] 11. Multi-Tile SRAM-Tiled MME FA2 Backward (S=256 causal GQA: dQ={dq11_cos:.6f}, dK={dk11_cos:.6f}, dV={dv11_cos:.6f})")
+
+    # 12. Single-.gplan Compiled Training Step (Forward + MSE Backward + FusedAdamW in 1 HL_IOCTL_CS!)
+    torch.manual_seed(59)
+    tm_comp = TrainMLP(128, 256).float().to("gaudi_open")
+    tx12 = torch.randn(32, 128, dtype=torch.float32).to("gaudi_open")
+    ty12 = torch.randn(32, 128, dtype=torch.float32).to("gaudi_open")
+    trainer = torch.gaudi_open.compile_training_step(tm_comp, batch_size=32, lr=2e-2, weight_decay=0.01)
+    t0 = time.perf_counter()
+    l12_start = trainer.step(tx12, ty12)
+    for _ in range(29):
+        l12_end = trainer.step(tx12, ty12)
+    step_ms = (time.perf_counter() - t0) * 1e3 / 30.0
+    assert l12_end < l12_start * 0.25, f"Compiled .gplan training did not converge: {l12_start} -> {l12_end}"
+    print(
+        f"[PASS] 12. Single-.gplan Compiled Training (Fwd+Bwd+FusedAdamW in 1 CS: "
+        f"loss {l12_start:.4f} -> {l12_end:.4f}, {step_ms:.2f} ms/step)"
+    )
+
+    # 13. ProcessGroupGaudiOpen (DDP AllReduce AVG, FSDP AllGather/ReduceScatter, EP All-to-All, 2D TPxEP Mesh!)
+    import threading
+    import torch.distributed as dist
+
+    pg_errors = []
+    pg_stats_r0 = {}
+
+    def _run_pg_rank(r_idx: int):
+        try:
+            pg = torch.gaudi_open.ProcessGroupGaudiOpen(
+                store=None,
+                rank=r_idx,
+                size=2,
+                transport="tcp",
+                group_name="test_pg_v05",
+                master_addr="127.0.0.1",
+                master_port=29821,
+            )
+            # DDP AllReduce AVG: rank 0 has 1.0, rank 1 has 3.0 -> AVG = 2.0
+            t_ar = torch.full((1024,), float(1 + 2 * r_idx), dtype=torch.float32, device="gaudi_open")
+            opts = dist.AllreduceOptions()
+            opts.reduceOp = dist.ReduceOp.AVG
+            pg.allreduce([t_ar], opts).wait()
+            assert (t_ar.cpu() - 2.0).abs().max().item() < 1e-4
+
+            # FSDP _allgather_base + _reduce_scatter_base
+            local_shard = torch.full((512,), float(r_idx + 1), dtype=torch.float32, device="gaudi_open")
+            gathered = torch.empty((1024,), dtype=torch.float32, device="gaudi_open")
+            pg._allgather_base(gathered, local_shard).wait()
+            g_cpu = gathered.cpu()
+            assert (g_cpu[:512] - 1.0).abs().max().item() < 1e-4
+            assert (g_cpu[512:] - 2.0).abs().max().item() < 1e-4
+
+            grad_full = torch.cat([
+                torch.full((512,), float(r_idx + 1), dtype=torch.float32, device="gaudi_open"),
+                torch.full((512,), float((r_idx + 1) * 10), dtype=torch.float32, device="gaudi_open"),
+            ])
+            grad_shard = torch.empty((512,), dtype=torch.float32, device="gaudi_open")
+            rs_opts = dist.ReduceScatterOptions()
+            rs_opts.reduceOp = dist.ReduceOp.SUM
+            pg._reduce_scatter_base(grad_shard, grad_full, rs_opts).wait()
+            exp_rs = 3.0 if r_idx == 0 else 30.0
+            assert (grad_shard.cpu() - exp_rs).abs().max().item() < 1e-4
+
+            # EP alltoall_base
+            a2a_in = torch.cat([
+                torch.full((256,), float(r_idx * 10 + 0), dtype=torch.float32, device="gaudi_open"),
+                torch.full((256,), float(r_idx * 10 + 1), dtype=torch.float32, device="gaudi_open"),
+            ])
+            a2a_out = torch.empty_like(a2a_in)
+            pg.alltoall_base(a2a_out, a2a_in, [], []).wait()
+            ao = a2a_out.cpu()
+            assert (ao[:256] - float(0 * 10 + r_idx)).abs().max().item() < 1e-4
+            assert (ao[256:] - float(1 * 10 + r_idx)).abs().max().item() < 1e-4
+
+            pg.barrier().wait()
+            if r_idx == 0:
+                pg_stats_r0.update(pg.stats())
+            pg.comm.destroy()
+        except Exception as e:
+            pg_errors.append((r_idx, repr(e)))
+
+    ths = [threading.Thread(target=_run_pg_rank, args=(r,)) for r in range(2)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    assert not pg_errors, f"ProcessGroupGaudiOpen errors: {pg_errors}"
+    assert "GAUDI_OPEN" in dist.Backend._plugins, f"gaudi_open backend not registered: {dist.Backend._plugins}"
+    print(
+        f"[PASS] 13. ProcessGroupGaudiOpen (DDP AllReduce-AVG, FSDP AllGather+ReduceScatter, "
+        f"EP AllToAll, transport={pg_stats_r0.get('transport')}, dmabuf_fd={pg_stats_r0.get('dmabuf_fd')})"
+    )
+
     clean, bad = torch.gaudi_open.audit_zero_synapse()
     assert clean, f"Forbidden closed libs loaded: {bad}"
     stats_end = torch_gaudi_open._C.get_stats()
     print(f"[STATS] mme={stats_end['mme_calls']}, tpc={stats_end['tpc_calls']}, pdma={stats_end['pdma_calls']}, sdpa={stats_end['sdpa_calls']}, plan_execs={stats_end['plan_execs']} | 0 SynapseAI libs!")
-    print("=== ALL 10/10 torch.gaudi_open v0.4 PRIVATEUSE1 TESTS PASSED! ===")
+    print("=== ALL 13/13 torch.gaudi_open v0.5 PRIVATEUSE1 TESTS PASSED! ===")
 
 
 if __name__ == "__main__":

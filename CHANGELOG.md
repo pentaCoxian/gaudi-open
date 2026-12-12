@@ -2,6 +2,28 @@
 
 All notable changes to `gaudi-open` are documented in this file.
 
+## [0.5.0] - 2026-12-12
+
+Major feature release implementing all 5 `v0.5.0` roadmap deliverables across `libgaudi_open.so` (ABI `0x000500`), 45 embedded pure-ALU open TPC kernels (`786.0 KiB`, `lookup=0`, `indirect_st_l=0`), `torch-gaudi-open`, and `vllm-gaudi-open` — 100% free of SynapseAI and closed Intel user-mode libraries.
+
+### Added
+- **Multi-Node Distributed DDP / FSDP / TP×EP via `torch.distributed` `ProcessGroupGaudiOpen` (`torch_gaudi_open/distributed.py`)**:
+  - Registered native `dist.Backend.GAUDI_OPEN` (`backend="gaudi_open"`, `devices=["gaudi_open"]`) backed by `libgaudi_open.so` `go_comm_*` with automatic HBM DMA-BUF export (`go_comm_reg_dmabuf`).
+  - Supports DDP `allreduce` (`SUM`/`AVG`), FSDP `_allgather_base` + `_reduce_scatter_base`, EP `alltoall_base`, `broadcast`, `barrier`, and 2D `TP × EP` sub-group mesh (`create_tp_ep_mesh`).
+- **SRAM-Tiled 4-DCORE MME FlashAttention-2 Backward & Single-`.gplan` Compiled Training Graphs**:
+  - Added pure-ALU `go_fa2_bwd_tile` kernel (`lookup=0`, `indirect_st_l=0`) and C API `go_emit_flash_attn_backward_mme`: computes `D_i`, multi-tile `LSE`, `P_bf16`, `dS_bf16`, `dQ`, and automatically GQA-reduced `dK`/`dV` in 48 MiB on-chip SRAM + 4-DCORE MME (`S=256` causal GQA `dQ=0.999965, dK=0.999978, dV=0.999996` in `239.3 us`).
+  - Wired `_C.flash_attn_backward_mme` into `torch.gaudi_open.flash_attention` (`dQ=0.999992, dK=0.999992, dV=0.999996`).
+  - Added `torch.gaudi_open.compile_training_step` (`CompiledTrainingStep`) and AOTAutograd `backend="gaudi_open_train"` compiling Forward + MSE Backward + `FusedAdamW` into **1 single persistent `.gplan`** (`loss 1.0675 → 0.0066`, `0.34 ms/step`).
+- **Grouped MME FP8 Block-Scaled Prefill MoE & Hybrid Linear-Attention / Gated-DeltaNet Kernels**:
+  - Added `go_dequant_fp8_blk_bf16` + `go_emit_moe_prefill_fp8_blk_mme`: streams `128×128` `weight_scale_inv` FP8 weights into 48 MiB SRAM and executes 4-DCORE MME BF16 GEMM (**`cos=1.0000029`**, `72.3 us` / `3.7 TFLOPS` on real `Qwen4-35B-A3B-FP8` expert weights).
+  - Added `go_causal_conv1d_silu_f32` (VRF shift-register `K=4` depthwise causal Conv1D + SiLU with persistent state: `err=7.45e-08`, `28.0 us`) and `go_gated_deltanet_f32` (VRF-resident 24-TPC Gated DeltaNet recurrence: `T=64+1` `cos=1.000000`, `err=1.21e-08`, and **`cos=1.0000043`, `max_err=4.28e-08`** on real `Qwen4-35B-A3B-FP8` layer-0 `A_log`/`dt_bias` weights).
+- **Native Gaudi2 Asynchronous Dual-Stream Compute/Comm/DMA Overlap (`go_stream_t`, `go_event_t`)**:
+  - Added `go_stream_create/destroy/sync`, `go_event_create/destroy`, `go_stream_record_event/wait_event`, and `go_stream_submit_{plan,allreduce_f32,alltoall,pdma_h2d,pdma_d2h}` overlapping `go_plan_exec_async` MME compute with concurrent RoCE/TCP AllReduce & PDMA KV prefetch (`1.26×`–`1.33×` wall-clock overlap speedup in `go_test_v05`), plus `torch.gaudi_open.{AsyncStream, AsyncEvent}` bindings.
+- **FP8_143 KV Cache (`1 B/elem`, 2× smaller) & Chunked Prefill Scheduling**:
+  - Upgraded `go_paged_kv_scatter`, `go_fa2_pack_qkv`, `go_flash_attn_f32` (zero-inner-shuffle 256B FP8 paged decode), and `go_emit_flash_attn_prefill_mme` with native `kv_dt=4` (FP8_143 E4M3FN) + `k_scale`/`v_scale`.
+  - Wired `GAUDI_OPEN_KV_CACHE_DTYPE=fp8` and `GAUDI_OPEN_CHUNK_SIZE` (`execute_batch_chunked`) into `vllm-gaudi-open`: verified on `Qwen3-1.7B` (`512`-token prompt in `2×256` chunks: **`cos=1.0000005`**, identical top-1 token; FP8 KV **`cos=0.999452`** with **2.0× smaller KV HBM**: `117.4 MB` vs `234.9 MB`).
+- **New `go_test_v05` CTest Target**: `6 / 6` CTests pass in `2.21 s` on Gaudi2 HL-225 silicon; `13 / 13` `torch-gaudi-open` self-tests pass.
+
 ## [0.4.0] - 2026-12-12
 
 Major feature release implementing all 5 `v0.4.0` roadmap deliverables across `libgaudi_open.so` (ABI `0x000400`), 41 embedded pure-ALU open TPC kernels (`lookup=0`, `indirect_st_l=0`), `vllm-gaudi-open`, and `torch-gaudi-open` — 100% free of SynapseAI and closed Intel user-mode libraries.

@@ -132,6 +132,11 @@ struct go_vllm_state {
 	int32_t  ep_size;
 	uint64_t ep_send_va;
 	uint64_t ep_recv_va;
+
+	/* v0.5 FP8_143 KV Cache (kv_cache_dt: 0=BF16 [2B/elem], 4=FP8_143 [1B/elem, 128K+ ctx!]) */
+	int32_t  kv_cache_dt;
+	float    kv_k_scale;         /* 0 -> 1.0f */
+	float    kv_v_scale;         /* 0 -> 1.0f */
 };
 
 struct go_vllm_mtp {
@@ -378,17 +383,27 @@ static go_sig_t emit_layer_attn(
 	sig = emit_rope(g, k, st->q_va, st->pos_va, hd, n_q,  (uint32_t)T, st->rope_theta, sig);
 	sig = emit_rope(g, k, st->k_va, st->pos_va, hd, n_kv, (uint32_t)T, st->rope_theta, sig);
 
-	/* Batched Paged KV Scatter */
+	/* Batched Paged KV Scatter (BF16 or FP8_143 1B/elem) */
+	const int is_fp8_kv = (st->kv_cache_dt == 4);
+	const enum go_dtype kv_pool_dt = is_fp8_kv ? GO_DT_UINT8 : GO_DT_BF16;
+	const float k_sc = (is_fp8_kv && st->kv_k_scale > 0.0f) ? st->kv_k_scale : 1.0f;
+	const float v_sc = (is_fp8_kv && st->kv_v_scale > 0.0f) ? st->kv_v_scale : 1.0f;
+
 	struct go_tpc_op sc;
 	memset(&sc, 0, sizeof(sc));
 	sc.tensors[0] = mk_td(st->k_va,            GO_DT_FP32,  hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0);
 	sc.tensors[1] = mk_td(st->v_va,            GO_DT_FP32,  hd, n_kv, (uint32_t)T, 1, 0, 0, 0, 0);
 	sc.tensors[2] = mk_td(st->slot_mapping_va, GO_DT_INT32, (uint32_t)T, 1, 1, 1, 0, 0, 0, 0);
-	sc.tensors[3] = mk_td(lw->k_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
-	sc.tensors[4] = mk_td(lw->v_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
+	sc.tensors[3] = mk_td(lw->k_pool_va,       kv_pool_dt,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
+	sc.tensors[4] = mk_td(lw->v_pool_va,       kv_pool_dt,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
 	sc.n_tensors = 5;
 	sc.srf[0] = hd; sc.srf[1] = n_kv; sc.srf[2] = (uint32_t)T;
 	sc.srf[3] = (uint32_t)st->block_size; sc.srf[4] = (uint32_t)st->block_shift;
+	if (is_fp8_kv) {
+		sc.srf[5] = 4u;
+		sc.srf[6] = f32_bits(1.0f / k_sc);
+		sc.srf[7] = f32_bits(1.0f / v_sc);
+	}
 	sc.grid[0] = n_kv * (uint32_t)T;
 	sc.grid[1] = 1;
 	sig = emit_tpc1(g, k->paged_kv_scatter, &sc, sig);
@@ -428,14 +443,19 @@ static go_sig_t emit_layer_attn(
 			fc.v_va               = lw->v_pool_va;
 			fc.block_table_va     = st->block_tables_va;
 			fc.o_va               = st->attn_out_va + tok_byte_off;
+			if (is_fp8_kv) {
+				fc.kv_dt   = 4;
+				fc.k_scale = k_sc;
+				fc.v_scale = v_sc;
+			}
 			sig = go_emit_flash_attn_prefill_mme(dev, g, &fc, &sig, 1, flush_us_accum);
 		}
 	} else {
 		struct go_tpc_op fa;
 		memset(&fa, 0, sizeof(fa));
 		fa.tensors[0] = mk_td(st->q_va,            GO_DT_FP32,  hd, n_q, (uint32_t)T, 1, 0, 0, 0, 0);
-		fa.tensors[1] = mk_td(lw->k_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
-		fa.tensors[2] = mk_td(lw->v_pool_va,       GO_DT_BF16,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
+		fa.tensors[1] = mk_td(lw->k_pool_va,       kv_pool_dt,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
+		fa.tensors[2] = mk_td(lw->v_pool_va,       kv_pool_dt,  hd, (uint32_t)st->block_size, n_kv, (uint32_t)st->num_blocks, 0, 0, 0, 0);
 		fa.tensors[3] = mk_td(st->attn_meta_va,    GO_DT_INT32, (uint32_t)T, 2, 1, 1, 0, 0, 0, 0);
 		fa.tensors[4] = mk_td(st->block_tables_va, GO_DT_INT32, (uint32_t)st->max_blocks_per_seq, (uint32_t)st->max_num_seqs, 1, 1, 0, 0, 0, 0);
 		fa.tensors[5] = mk_td(st->attn_out_va,     GO_DT_FP32,  hd, n_q, (uint32_t)T, 1, 0, 0, 0, 0);
@@ -443,8 +463,12 @@ static go_sig_t emit_layer_attn(
 		fa.srf[0] = hd; fa.srf[1] = (uint32_t)T; fa.srf[2] = (uint32_t)st->block_size;
 		fa.srf[3] = n_q; fa.srf[4] = n_kv; fa.srf[5] = (uint32_t)st->block_shift;
 		fa.srf[6] = 1u; /* mode 1: paged causal */
-		fa.srf[7] = 1u; /* BF16 KV pool */
+		fa.srf[7] = is_fp8_kv ? 4u : 1u; /* FP8_143 or BF16 KV pool */
 		fa.srf[11] = f32_bits(inv_sqrt_hd);
+		if (is_fp8_kv) {
+			fa.srf[17] = f32_bits(k_sc);
+			fa.srf[18] = f32_bits(v_sc);
+		}
 		fa.grid[0] = n_q * (uint32_t)T;
 		fa.grid[1] = 1;
 		sig = emit_tpc1(g, k->flash_attn_f32, &fa, sig);

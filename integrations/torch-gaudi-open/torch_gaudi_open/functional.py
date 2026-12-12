@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""FlashAttention-2 Forward + Full 4-DCORE MME / 24-TPC Backward for `torch.gaudi_open`."""
+"""FlashAttention-2 Forward + SRAM-Tiled 4-DCORE MME Backward for `torch.gaudi_open`."""
 from __future__ import annotations
 
 import math
@@ -8,14 +8,18 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from . import _C
+
 
 class FlashAttention2Function(torch.autograd.Function):
     """Differentiable FlashAttention-2 on Gaudi2 HL-225 (zero SynapseAI).
 
     - Forward: Native 4-DCORE MME + 48 MiB SRAM tiled FlashAttention-2 (`F.scaled_dot_product_attention`).
-    - Backward: Exact `dQ, dK, dV` computed natively on Gaudi2 4-DCORE MME (zero-copy `trans_a`/`trans_b`
-      `bmm`) + 24-TPC (`softmax`, `_softmax_backward_data`, elementwise), supporting causal masks,
-      additive masks, and Grouped-Query Attention (GQA) head reduction!
+    - Backward:
+      - Fast path (causal/non-causal + GQA, `D % 64 == 0`, `attn_mask is None`): executes the new
+        v0.5 **SRAM-Tiled 4-DCORE MME + `go_fa2_bwd_tile`** backward kernel (`_C.flash_attn_backward_mme`)
+        in **1 single `HL_IOCTL_CS`** with automatic MME GQA head reduction!
+      - Custom-mask fallback: exact 4-DCORE MME (zero-copy `trans_a`/`trans_b` `bmm`) + 24-TPC backward.
     """
 
     @staticmethod
@@ -60,18 +64,29 @@ class FlashAttention2Function(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        q, k, v, _out, saved_mask = ctx.saved_tensors
+        q, k, v, out, saved_mask = ctx.saved_tensors
         attn_mask = saved_mask if ctx.has_mask else None
         is_causal = ctx.is_causal
         scale = ctx.scale
 
         B, n_q, S_q, D = q.shape
         _, n_kv, S_kv, _ = k.shape
+
+        # v0.5 Fast Path: Native SRAM-Tiled 4-DCORE MME + go_fa2_bwd_tile in ONE HL_IOCTL_CS!
+        if (
+            attn_mask is None
+            and q.device.type == "gaudi_open"
+            and (D % 64) == 0
+            and (n_q % n_kv) == 0
+        ):
+            dQ, dK, dV = _C.flash_attn_backward_mme(q, k, v, out, grad_out, is_causal, scale)
+            return dQ, dK, dV, None, None, None, None
+
+        # Explicit custom-mask path on Gaudi2 4-DCORE MME + 24-TPC
         gqa = n_q // n_kv
         q_dt, k_dt, v_dt = q.dtype, k.dtype, v.dtype
         dev = q.device
 
-        # Compute backward in FP32 on Gaudi2 4-DCORE MME + 24-TPC for full training precision
         q_f = q.to(torch.float32).contiguous()
         k_f = k.to(torch.float32).contiguous()
         v_f = v.to(torch.float32).contiguous()
@@ -87,7 +102,6 @@ class FlashAttention2Function(torch.autograd.Function):
         q_3d = q_f.reshape(B * n_q, S_q, D)
         dO_3d = dO_f.reshape(B * n_q, S_q, D)
 
-        # 1. Recompute attention scores S = (Q @ K^T) * scale + mask (zero-copy trans_b MME!)
         scores = torch.bmm(q_3d, k_exp.transpose(-1, -2)) * scale
         if is_causal:
             causal = torch.triu(torch.full((S_q, S_kv), -1e9, dtype=torch.float32), diagonal=1).to(dev)
@@ -104,19 +118,10 @@ class FlashAttention2Function(torch.autograd.Function):
                 m = m.expand(B, n_q, S_q, S_kv).reshape(B * n_q, S_q, S_kv)
             scores = scores + m
 
-        # 2. P = softmax(S, dim=-1) on 24-TPC
         P = F.softmax(scores, dim=-1)
-
-        # 3. dV = P^T @ dO (zero-copy trans_a MME!)
         dV_exp = torch.bmm(P.transpose(-1, -2), dO_3d)
-
-        # 4. dP = dO @ V^T (zero-copy trans_b MME!)
         dP = torch.bmm(dO_3d, v_exp.transpose(-1, -2))
-
-        # 5. dS = P * (dP - sum(dP * P, dim=-1, keepdim=True)) * scale
         dS = torch._softmax_backward_data(dP, P, -1, torch.float32) * scale
-
-        # 6. dQ = dS @ K  and  dK = dS^T @ Q (4-DCORE MME!)
         dQ_3d = torch.bmm(dS, k_exp)
         dK_exp = torch.bmm(dS.transpose(-1, -2), q_3d)
 
@@ -128,15 +133,7 @@ class FlashAttention2Function(torch.autograd.Function):
             dK = dK_exp.reshape(B, n_kv, S_kv, D)
             dV = dV_exp.reshape(B, n_kv, S_kv, D)
 
-        return (
-            dQ.to(q_dt),
-            dK.to(k_dt),
-            dV.to(v_dt),
-            None,
-            None,
-            None,
-            None,
-        )
+        return dQ.to(q_dt), dK.to(k_dt), dV.to(v_dt), None, None, None, None
 
 
 def flash_attention(
@@ -148,5 +145,5 @@ def flash_attention(
     scale: Optional[float] = None,
     enable_gqa: bool = False,
 ) -> torch.Tensor:
-    """Differentiable FlashAttention-2 (MME-FA2 forward + MME/TPC backward) on `torch.gaudi_open`."""
+    """Differentiable FlashAttention-2 (SRAM-Tiled MME-FA2 forward + SRAM-Tiled MME-FA2 backward)."""
     return FlashAttention2Function.apply(query, key, value, attn_mask, is_causal, scale, enable_gqa)
