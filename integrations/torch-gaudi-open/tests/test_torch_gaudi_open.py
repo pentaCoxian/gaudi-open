@@ -484,11 +484,137 @@ def main() -> None:
         f"EP AllToAll, transport={pg_stats_r0.get('transport')}, dmabuf_fd={pg_stats_r0.get('dmabuf_fd')})"
     )
 
+    # 14. Open-Source Triton-to-TPC / MLIR Kernel Frontend (@triton_tpc.jit -> MLIR -> TPC-C -> lookup=0 ELF -> .gplan!)
+    from torch_gaudi_open import triton_tpc
+    from torch_gaudi_open.triton_tpc import tl
+
+    @triton_tpc.jit
+    def _t14_rmsnorm(x_ptr, w_ptr, out_ptr, stride, N, eps, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < N
+        x = tl.load(x_ptr + row * stride + cols, mask=mask, other=0.0)
+        w = tl.load(w_ptr + cols, mask=mask, other=1.0)
+        ss = tl.sum(x * x, axis=0)
+        rstd = tl.rsqrt(ss / N + eps)
+        tl.store(out_ptr + row * stride + cols, x * rstd * w, mask=mask)
+
+    @triton_tpc.jit
+    def _t14_softmax(x_ptr, out_ptr, stride, N, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < N
+        x = tl.load(x_ptr + row * stride + cols, mask=mask, other=-1e30)
+        mx = tl.max(x, axis=0)
+        e = tl.exp(x - mx)
+        e = tl.where(mask, e, 0.0)
+        s = tl.sum(e, axis=0)
+        tl.store(out_ptr + row * stride + cols, e / s, mask=mask)
+
+    torch.manual_seed(61)
+    x14 = torch.randn(32, 300, device="gaudi_open")
+    w14 = torch.randn(300, device="gaudi_open")
+    o14 = torch.empty_like(x14)
+    mlir_text = _t14_rmsnorm.inspect_mlir(x14, w14, o14, 300, 300, 1e-6, BLOCK=512)
+    assert "tpc.func @_t14_rmsnorm" in mlir_text and "lookup = 0" in mlir_text
+    us14_rms = _t14_rmsnorm[(32,)](x14, w14, o14, 300, 300, 1e-6, BLOCK=512)
+    ref14_rms = x14.cpu() * torch.rsqrt(x14.cpu().pow(2).mean(-1, keepdim=True) + 1e-6) * w14.cpu()
+    err14_rms = (o14.cpu() - ref14_rms).abs().max().item()
+    assert err14_rms < 1e-5, f"Triton RMSNorm err={err14_rms}"
+
+    # Embed @triton_tpc.jit softmax with 4-DCORE MME GEMM in a single .gplan!
+    a14 = (torch.randn(32, 256) * 0.1).to(torch.bfloat16).to("gaudi_open")
+    b14 = (torch.randn(256, 256) * 0.1).to(torch.bfloat16).to("gaudi_open")
+    mm14 = torch.empty(32, 256, dtype=torch.bfloat16, device="gaudi_open")
+    sm14 = torch.empty(32, 256, dtype=torch.bfloat16, device="gaudi_open")
+    pb14 = torch_gaudi_open._C.PlanBuilder()
+    pb14.emit_mm(a14.data_ptr(), b14.data_ptr(), mm14.data_ptr(), 32, 256, 256, 1, False, False)
+    res14 = _t14_softmax.emit_to_plan(pb14, (32,), mm14, sm14, 256, 256, BLOCK=256)
+    plan14 = pb14.compile()
+    us14_plan = plan14.execute()
+    ref14_sm = torch.softmax((a14.cpu().float() @ b14.cpu().float()).bfloat16().float(), dim=-1)
+    err14_sm = (sm14.cpu().float() - ref14_sm).abs().max().item()
+    assert err14_sm < 1e-3 and res14.lookup_count == 0
+    print(
+        f"[PASS] 14. Triton-to-TPC / MLIR Frontend (RMSNorm err={err14_rms:.2e} {us14_rms:.1f}us | "
+        f"Triton+MME .gplan err={err14_sm:.2e} {us14_plan:.1f}us, lookup={res14.lookup_count})"
+    )
+
+    # 15. Native PyTorch DeviceMesh + DTensor + FSDP2 (fully_shard) + LoRA + RoCE Telemetry
+    import os
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29677"
+    os.environ["GAUDI_OPEN_COMM_TRANSPORT"] = "tcp"
+    dist.init_process_group(backend="gaudi_open", rank=0, world_size=1)
+    try:
+        mesh15 = torch.gaudi_open.init_device_mesh((1,), mesh_dim_names=("dp",))
+        x15 = torch.randn(16, 128, device="gaudi_open")
+        dt15 = distribute_tensor(x15, mesh15, [Shard(0)]).redistribute(mesh15, [Replicate()])
+        assert isinstance(dt15, DTensor)
+
+        class _Block15(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(128, 128, bias=False)
+                self.o_proj = nn.Linear(128, 128, bias=False)
+
+            def forward(self, x):
+                return x + self.o_proj(F.silu(self.q_proj(x)))
+
+        torch.manual_seed(67)
+        m15 = nn.Sequential(_Block15(), _Block15()).to("gaudi_open")
+        torch.gaudi_open.inject_lora(m15, r=8, alpha=16.0)
+        torch.gaudi_open.apply_fsdp2(m15, mesh=mesh15, layer_cls=_Block15, reshard_after_forward=True)
+        n_dt15 = sum(1 for p in m15.parameters() if isinstance(p, DTensor))
+        assert n_dt15 > 0
+        opt15 = torch.optim.AdamW([p for p in m15.parameters() if p.requires_grad], lr=5e-3)
+        tgt15 = torch.randn(16, 128, device="gaudi_open")
+        l15_0 = None
+        for _ in range(6):
+            opt15.zero_grad()
+            loss15 = ((m15(x15) - tgt15) ** 2).mean()
+            if l15_0 is None:
+                l15_0 = loss15.cpu().item()
+            loss15.backward()
+            opt15.step()
+            l15_end = loss15.cpu().item()
+        assert l15_end < l15_0, f"FSDP2 LoRA loss did not decrease: {l15_0} -> {l15_end}"
+    finally:
+        dist.destroy_process_group()
+    ri15 = torch.gaudi_open.get_roce_info()
+    print(
+        f"[PASS] 15. PyTorch Native DeviceMesh + DTensor + FSDP2 (fully_shard) + LoRA "
+        f"({n_dt15} DTensor params, loss {l15_0:.4f} -> {l15_end:.4f}, RoCE {ri15.get('dev_name')} "
+        f"{ri15.get('active_ports')}/{ri15.get('num_ports')} ports)"
+    )
+
+    # 16. Native Hardware FP8_143 MME GEMM, NVFP4 MME GEMM & 3D Interleaved MRoPE
+    torch.manual_seed(71)
+    x16 = (torch.randn(64, 256) * 0.5).to(torch.bfloat16)
+    w16_f = torch.randn(128, 256) * 0.5
+    w16_sc = w16_f.abs().amax(dim=1).clamp_min(1e-6) / 240.0
+    w16_fp8 = (w16_f / w16_sc[:, None]).clamp(-240.0, 240.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    out16_fp8 = torch.gaudi_open.gemm_fp8_mme(
+        x16.to("gaudi_open"), w16_fp8.to("gaudi_open"), w16_sc.to("gaudi_open"), True, False
+    ).cpu()
+    ref16_fp8 = x16.float() @ (w16_fp8.view(torch.float8_e4m3fn).float() * w16_sc[:, None]).T
+    cos16_fp8 = F.cosine_similarity(out16_fp8.flatten(), ref16_fp8.flatten(), dim=0).item()
+    assert cos16_fp8 > 0.998, f"FP8 MME GEMM cos={cos16_fp8}"
+
+    # 3D Interleaved MRoPE (Qwen4-VL [11, 11, 10], rot_dim=64, head_dim=256)
+    mr_x = torch.randn(8, 4, 256, dtype=torch.float32)
+    mr_p = torch.stack([torch.arange(8), torch.arange(8) // 2, torch.arange(8) % 2], dim=0).to(torch.int32)
+    mr_y = torch.gaudi_open.mrope_3d(mr_x.to("gaudi_open"), mr_p.to("gaudi_open"), 64, 1e7, [11, 11, 10], True).cpu()
+    assert torch.isfinite(mr_y).all() and (mr_y[..., 64:] - mr_x[..., 64:]).abs().max().item() == 0.0
+    print(f"[PASS] 16. Native Hardware FP8_143 MME GEMM (cos={cos16_fp8:.6f}) & 3D Interleaved MRoPE (tail exact=0.0)")
+
     clean, bad = torch.gaudi_open.audit_zero_synapse()
     assert clean, f"Forbidden closed libs loaded: {bad}"
     stats_end = torch_gaudi_open._C.get_stats()
     print(f"[STATS] mme={stats_end['mme_calls']}, tpc={stats_end['tpc_calls']}, pdma={stats_end['pdma_calls']}, sdpa={stats_end['sdpa_calls']}, plan_execs={stats_end['plan_execs']} | 0 SynapseAI libs!")
-    print("=== ALL 13/13 torch.gaudi_open v0.5 PRIVATEUSE1 TESTS PASSED! ===")
+    print("=== ALL 16/16 torch.gaudi_open v0.6 PRIVATEUSE1 TESTS PASSED! ===")
 
 
 if __name__ == "__main__":

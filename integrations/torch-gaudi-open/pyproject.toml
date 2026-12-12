@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "torch-gaudi-open"
-version = "0.5.0"
+version = "0.6.0"
 description = "Experimental PyTorch PrivateUse1 (torch.gaudi_open) backend over standalone libgaudi_open.so (ZERO SynapseAI)"
 requires-python = ">=3.10"
 license = "MIT"

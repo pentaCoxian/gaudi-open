@@ -49,6 +49,10 @@ class ProcessGroupGaudiOpen(dist.ProcessGroup):
         self._size = int(size)
         self._transport = transport or os.environ.get("GAUDI_OPEN_COMM_TRANSPORT", "auto")
         self._group_name = group_name or f"go_pg_{os.getpid()}_{_PG_COUNTER}"
+        try:
+            self._set_group_name(self._group_name)
+        except Exception:
+            pass
         self._dmabuf_registered = False
 
         # Negotiate rendezvous (master_addr, master_port) cleanly via the PyTorch Store if present!
@@ -77,6 +81,20 @@ class ProcessGroupGaudiOpen(dist.ProcessGroup):
 
     def getBackendName(self) -> str:
         return "gaudi_open"
+
+    @property
+    def group_name(self) -> str:
+        return self._group_name
+
+    def _set_group_name(self, name: str) -> None:
+        self._group_name = str(name)
+
+    @property
+    def group_desc(self) -> str:
+        return self._group_name
+
+    def _set_group_desc(self, desc: str) -> None:
+        pass
 
     @property
     def comm(self) -> _C.CommGroup:
@@ -189,6 +207,34 @@ class ProcessGroupGaudiOpen(dist.ProcessGroup):
     def barrier(self, opts=None):
         self._comm.barrier()
         return _completed_work()
+
+    def allgather_into_tensor_coalesced(
+        self, output_tensors: List[torch.Tensor], input_tensors: List[torch.Tensor], opts=None
+    ):
+        for out_t, in_t in zip(output_tensors, input_tensors):
+            self._allgather_base(out_t, in_t, opts)
+        return _completed_work(output_tensors)
+
+    def reduce_scatter_tensor_coalesced(
+        self, output_tensors: List[torch.Tensor], input_tensors: List[torch.Tensor], opts=None
+    ):
+        for out_t, in_t in zip(output_tensors, input_tensors):
+            self._reduce_scatter_base(out_t, in_t, opts)
+        return _completed_work(output_tensors)
+
+    def allreduce_coalesced(self, tensors: List[torch.Tensor], opts=None):
+        return self.allreduce(tensors, opts)
+
+    def scatter(self, output_tensors: List[torch.Tensor], input_tensors: List[List[torch.Tensor]], opts=None):
+        root = int(opts.rootRank) if opts is not None else 0
+        for idx, out_t in enumerate(output_tensors):
+            buf = torch.empty((self._size,) + tuple(out_t.shape), dtype=out_t.dtype, device="gaudi_open")
+            if self._rank == root:
+                for r, src in enumerate(input_tensors[idx]):
+                    buf[r].copy_(src.to("gaudi_open"))
+            self._comm.broadcast(buf, root)
+            out_t.copy_(buf[self._rank].to(out_t.device))
+        return _completed_work(output_tensors)
 
 
 def _create_process_group_gaudi_open(store, rank: int, size: int, timeout: timedelta):

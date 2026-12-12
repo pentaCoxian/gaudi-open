@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCache
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, LogprobsLists, ModelRunnerOutput
 
 from .engine import GaudiOpenTransformerEngine, PagedBatchReqSpec
+from .hybrid_engine import HybridMoEEngine, is_hybrid_model_dir
 from .runtime import GaudiOpenDevice
 
 if TYPE_CHECKING:
@@ -73,14 +74,29 @@ class GaudiOpenModelRunner:
         self.tp_rank = int(tp_rank)
         self.tp_size = int(tp_size)
 
-        self.engine = GaudiOpenTransformerEngine(
-            dev,
-            self.model_config.model,
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-            tp_comm=tp_comm,
-        )
-        self.model = _DummyGaudiModule(self.engine)
+        self.is_hybrid = is_hybrid_model_dir(self.model_config.model)
+        if self.is_hybrid:
+            kv_dt = os.environ.get("GAUDI_OPEN_KV_CACHE_DTYPE", "bf16")
+            self.hybrid_engine = HybridMoEEngine(
+                self.model_config.model,
+                device_idx=0,
+                max_seq_len=max(256, int(self.model_config.max_model_len or 2048)),
+                load_vision=bool(os.environ.get("GAUDI_OPEN_LOAD_VISION", "0") == "1"),
+                load_mtp=bool(int(os.environ.get("GAUDI_OPEN_MTP_K", "0") or "0") > 0),
+                kv_cache_dtype=kv_dt,
+            )
+            self.engine = None
+            self.model = nn.Module()
+        else:
+            self.hybrid_engine = None
+            self.engine = GaudiOpenTransformerEngine(
+                dev,
+                self.model_config.model,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                tp_comm=tp_comm,
+            )
+            self.model = _DummyGaudiModule(self.engine)
 
         # v0.2 MTP / Speculative Decoding k (0 = disabled; 1..4 via GAUDI_OPEN_MTP_K or speculative_config)
         spec_cfg = getattr(vllm_config, "speculative_config", None)
@@ -97,6 +113,9 @@ class GaudiOpenModelRunner:
         self._default_rng = np.random.default_rng(self.model_config.seed or 0)
 
     def load_model(self) -> None:
+        if self.is_hybrid and self.hybrid_engine is not None:
+            self.hybrid_engine.load_weights()
+            return
         self.engine.load_weights()
         logger.info(
             "GaudiOpenModelRunner loaded %.2f GB weights (%s, quant=%s, moe=%s) into Gaudi2 HBM in %.2fs.",

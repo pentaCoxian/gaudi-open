@@ -31,8 +31,82 @@ from .train_graph import (
     gaudi_open_train_compiler_backend,
     register_train_backend,
 )
+from . import triton_tpc
+from .fsdp2 import GaudiOpenLoRALinear, apply_fsdp2, init_device_mesh_gaudi_open, inject_lora
 
 _REGISTERED = False
+
+
+class Stream:
+    """PyTorch-compatible device stream wrapper for FSDP2/DTensor."""
+
+    def __init__(self, device=None, priority: int = 0):
+        self.device = torch.device("gaudi_open", 0) if device is None else torch.device(device)
+        self.priority = priority
+
+    def wait_stream(self, other: "Stream") -> None:
+        return
+
+    def wait_event(self, event: "Event") -> None:
+        return
+
+    def record_event(self, event: "Event | None" = None) -> "Event":
+        return event if event is not None else Event()
+
+    def synchronize(self) -> None:
+        _C.synchronize()
+
+    def query(self) -> bool:
+        return True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+class Event:
+    """PyTorch-compatible device event wrapper for FSDP2/DTensor."""
+
+    def __init__(self, enable_timing: bool = False):
+        self.enable_timing = enable_timing
+
+    def record(self, stream: "Stream | None" = None) -> None:
+        return
+
+    def wait(self, stream: "Stream | None" = None) -> None:
+        return
+
+    def synchronize(self) -> None:
+        _C.synchronize()
+
+    def query(self) -> bool:
+        return True
+
+    def elapsed_time(self, end_event: "Event") -> float:
+        return 0.0
+
+
+class _StreamContext:
+    def __init__(self, s: Stream | None):
+        self.s = s
+
+    def __enter__(self):
+        return self.s
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+_DEFAULT_STREAM: Stream | None = None
+
+
+def _current_stream(device=None) -> Stream:
+    global _DEFAULT_STREAM
+    if _DEFAULT_STREAM is None:
+        _DEFAULT_STREAM = Stream(device)
+    return _DEFAULT_STREAM
 
 
 def _register_backend() -> None:
@@ -46,12 +120,15 @@ def _register_backend() -> None:
 
     mod = types.ModuleType("torch.gaudi_open")
     mod.is_available = is_available
+    mod.is_initialized = lambda: True
     mod.device_count = device_count
     mod.current_device = current_device
     mod.set_device = set_device
     mod.synchronize = synchronize
     mod.empty_cache = empty_cache
     mod.memory_allocated = memory_allocated
+    mod.max_memory_allocated = memory_allocated
+    mod.reset_peak_memory_stats = lambda device=None: None
     mod.get_device_name = get_device_name
     mod.get_telemetry = get_telemetry
     mod.get_roce_info = get_roce_info
@@ -63,12 +140,28 @@ def _register_backend() -> None:
     mod.ProcessGroupGaudiOpen = ProcessGroupGaudiOpen
     mod.create_tp_ep_mesh = create_tp_ep_mesh
     mod.compile_training_step = compile_training_step
+    mod.triton_tpc = triton_tpc
+    mod.init_device_mesh = init_device_mesh_gaudi_open
+    mod.apply_fsdp2 = apply_fsdp2
+    mod.inject_lora = inject_lora
+    mod.GaudiOpenLoRALinear = GaudiOpenLoRALinear
+    mod.gemm_fp8_mme = _C.gemm_fp8_mme
+    mod.gemm_nvfp4_mme = _C.gemm_nvfp4_mme
+    mod.mrope_3d = _C.mrope_3d
     mod.CommGroup = _C.CommGroup
     mod.AsyncStream = _C.AsyncStream
     mod.AsyncEvent = _C.AsyncEvent
+    mod.Stream = Stream
+    mod.Event = Event
+    mod.current_stream = _current_stream
+    mod.default_stream = _current_stream
+    mod.set_stream = lambda s: None
+    mod.stream = lambda s: _StreamContext(s)
     mod._is_in_bad_fork = lambda: False
     mod.manual_seed = lambda seed: None
     mod.manual_seed_all = lambda seed: None
+    mod.get_rng_state = lambda device=None: torch.get_rng_state()
+    mod.set_rng_state = lambda state, device=None: torch.set_rng_state(state)
 
     try:
         torch._register_device_module("gaudi_open", mod)

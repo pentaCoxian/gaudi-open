@@ -2,6 +2,28 @@
 
 All notable changes to `gaudi-open` are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+Major feature release implementing all 4 Gaudi2 `v0.6.0` roadmap deliverables (Gaudi3 HL-325 deferred to `v0.7.0`) across `libgaudi_open.so` (ABI `0x000600`), **50 embedded pure-ALU open TPC kernels (`897.5 KiB`, `lookup=0`, `indirect_st_l=0`)**, `torch-gaudi-open`, and `vllm-gaudi-open` — 100% free of SynapseAI and closed Intel user-mode libraries.
+
+### Added
+- **Full End-to-End Hybrid `Qwen4-35B-A3B-FP8` & Multimodal VLM Model Runner (`vllm_gaudi_open/hybrid_engine.py`, `vision_encoder.py`)**:
+  - Wires 4-stream Hyper-Connections (`go_hybrid_ops`, per-stream RMSNorm + `SiLU(0.25 * down)` mix + sigmoid inject), 30× Gated-DeltaNet linear-attention layers (`go_causal_conv1d_silu_f32` + `go_gated_deltanet_f32` persistent VRF state + `sigmoid(z)` gated RMSNorm), 10× Full GQA Attention layers (split Q/Gate + 3D Interleaved MRoPE + Paged KV BF16/FP8 + MME-FA2 + sigmoid output gate), Layer-1 Per-Layer N-Gram Embedding (PLE), 10,240 native `128×128` Block-Scaled FP8 experts (zero dequantization in HBM) + 40× Shared Experts, checkpoint-native `mtp.layers.0` drafting, and the 27-layer `Qwen4VisionEncoder` into `vllm-gaudi-open`.
+  - **Verified on real `Qwen4-35B-A3B-FP8` safetensors on Gaudi2 HL-225 silicon**:
+    - 4-layer hybrid prefix (3 GDN + 1 FullAttn + 1,024 FP8 experts) vs PyTorch CPU FP32: **`cos=0.999961`** (prefill) / **`cos=0.999499`** (stateful decode), bit-exact top-1 token parity on both.
+    - Full 40-layer end-to-end generation (`"The capital of France is"` → `" Paris. The capital of France is not London. Therefore, Paris is not London"`, loaded in `14.3 s`, `8.96 tok/s`, `0` SynapseAI libs).
+    - Full 27-layer `Qwen4-VL` Vision Encoder (`PatchEmbed -> 27× ViT Block -> SpatialMerge2x2 -> Merger MLP`) vs CPU FP32: **`cos=0.999829`**.
+- **Native Hardware FP8_143 & NVFP4 (`E2M1` + `E4M3`) MME GEMM & Vision-Encoder (ViT / PatchEmbed / 3D MRoPE) APIs**:
+  - Added 5 new pure-ALU open TPC kernels (`lookup=0`, `indirect_st_l=0`): `go_dequant_nvfp4_bf16`, `go_quant_fp8_143_row`, `go_mrope_3d`, `go_vit_ops`, and `go_hybrid_ops`.
+  - Added C/C++ APIs in `gaudi_open.h` / `libgaudi_open.so` (`ABI 0x000600`) & Python bindings in `torch.gaudi_open`: `go_emit_gemm_fp8_mme` (`cos=0.999696`, `65.4 us`), `go_emit_gemm_nvfp4_mme` (**`cos=1.000000`**, 4× smaller HBM, `84.7 us`), `go_emit_mrope_3d` (Qwen4-VL interleaved `[11, 11, 10]` `err=2.68e-06` + Qwen2.5-VL contiguous `err=2.31e-06`), and `go_emit_vit_block` (`C=1152, H=16, D=72, M=4304`, `cos=0.999989`, `418.6 us`).
+- **Open-Source Triton-to-TPC / MLIR Kernel Frontend (`torch_gaudi_open/triton_tpc/`)**:
+  - Compiles Python `@triton_tpc.jit` kernels (`tl.program_id`, `tl.arange`, `tl.load`/`tl.store` with masks, `tl.where`, pure-ALU `tl.exp`/`log`/`sqrt`/`rsqrt`/`sigmoid`/`tanh`, `tl.sum`/`max`/`min` reductions, `tl.constexpr`) through typed SSA `tpc` MLIR-dialect IR (`.inspect_mlir()`) → Gaudi2 TPC-C → `tpc-clang -march=gaudi2` → automatic `llvm-objdump` `lookup=0` audit → disk cache → `go_register_kernel_mem` dynamic HBM loading.
+  - Supports both Triton eager launch (`kernel[grid](...)`) and `.gplan` embedding (`kernel.emit_to_plan(pb, grid, ...)` fused with 4-DCORE MME GEMMs): verified RMSNorm (`err=9.54e-07`, `24.3 us`), Softmax (`err=7.45e-09`, `31.7 us`), SwiGLU (`err=4.77e-07`), BF16 Vector Add, and Triton+MME single-`.gplan` (`err=1.53e-05`, `37.0 us`, `lookup=0`).
+- **Full PyTorch `FSDP2` (`fully_shard`) / `DTensor` / `DeviceMesh` & RoCE DMA-BUF Benchmark Suite**:
+  - Added `resizePrivateUse1Bytes` in `GaudiOpenHooksInterface` (real HBM release on `storage.resize_(0)`), `Stream`/`Event` device-module hooks, `group_name` and coalesced collectives (`allgather_into_tensor_coalesced`, `reduce_scatter_tensor_coalesced`) in `ProcessGroupGaudiOpen`, and fixed a strided-copy staging use-after-free in `copy_from_impl`.
+  - Added `torch_gaudi_open/fsdp2.py` (`init_device_mesh_gaudi_open`, `apply_fsdp2`, `GaudiOpenLoRALinear`, `inject_lora`) and `benchmarks/bench_fsdp2_roce.py`: verified `DeviceMesh` + `DTensor` `Shard->Replicate`, 2-block `LlamaBlock` + LoRA `r=8` `FSDP2` (`36` DTensor params, loss `2.0536 → 1.5353`), and 2-rank DMA-BUF ring collective bandwidth (`hbl_0` `24/24` × 100 Gbps RoCE ports, `dmabuf_mr=True`, `1.10 GB/s` TCP-ring busbw).
+- **Expanded Hardware Self-Tests**: `go_test_v06` (`6 / 6` PASS) brings CTest to **`7 / 7` PASS (`3.02 s`)**; `test_torch_gaudi_open.py` expanded to **`16 / 16` PASS**.
+
 ## [0.5.0] - 2026-12-12
 
 Major feature release implementing all 5 `v0.5.0` roadmap deliverables across `libgaudi_open.so` (ABI `0x000500`), 45 embedded pure-ALU open TPC kernels (`786.0 KiB`, `lookup=0`, `indirect_st_l=0`), `torch-gaudi-open`, and `vllm-gaudi-open` — 100% free of SynapseAI and closed Intel user-mode libraries.

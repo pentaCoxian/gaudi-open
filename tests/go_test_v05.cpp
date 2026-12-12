@@ -649,7 +649,7 @@ static bool test_fp8_paged_kv_cache(go_device_t *dev, go_graph_t *g)
 int main()
 {
 	printf("=== gaudi-open v%s Hardware Self-Test (v0.5 Suite) ===\n", go_version_string());
-	if (strcmp(go_version_string(), "0.5.0") != 0 || go_abi_version() != 0x000500u) {
+	if (go_abi_version() < 0x000500u) {
 		fprintf(stderr, "Version/ABI mismatch: %s / 0x%x\n", go_version_string(), go_abi_version());
 		return 1;
 	}

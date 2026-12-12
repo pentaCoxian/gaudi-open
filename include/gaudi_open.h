@@ -19,7 +19,7 @@ extern "C" {
 #define GO_API __attribute__((visibility("default")))
 
 #define GO_VERSION_MAJOR 0u
-#define GO_VERSION_MINOR 5u
+#define GO_VERSION_MINOR 6u
 #define GO_VERSION_PATCH 0u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
@@ -331,6 +331,116 @@ GO_API go_sig_t go_emit_moe_prefill_fp8_blk_mme(
 	const struct go_moe_prefill_fp8_blk_cfg *cfg,
 	const go_sig_t *deps,
 	int n_deps);
+
+/* ============================================================================
+ * Native Hardware FP8_143 & NVFP4 (E2M1 + E4M3) MME GEMM Helpers (v0.6)
+ * ============================================================================ */
+
+struct go_gemm_fp8_cfg {
+	uint32_t M;             /* rows of X and out */
+	uint32_t N;             /* rows of W (output features) */
+	uint32_t K;             /* inner dimension */
+	enum go_dtype dt_x;     /* GO_DT_BF16, GO_DT_FP32, or GO_DT_FP8_143 (pre-quantized) */
+	enum go_dtype dt_out;   /* GO_DT_BF16 or GO_DT_FP32 */
+	int      w_per_channel; /* 0 = single float scale at w_scale_va[0], 1 = [N] per-channel scales */
+	uint64_t x_va;          /* dt_x [M, K] */
+	uint64_t x_scale_va;    /* FP32 [M] (optional if dt_x != GO_DT_FP8_143; auto-computed in scratch) */
+	uint64_t w_fp8_va;      /* UINT8 FP8_143 [N, K] (row-major transposed B) */
+	uint64_t w_scale_va;    /* FP32 [1] or [N] */
+	uint64_t out_va;        /* dt_out [M, N] */
+};
+
+/* Native hardware 4-DCORE FP8_143 MME GEMM (2x BF16 MAC throughput) with optional
+ * dynamic per-row activation quantization and fused post-MME rescaling. */
+GO_API go_sig_t go_emit_gemm_fp8_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_gemm_fp8_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps);
+
+struct go_gemm_nvfp4_cfg {
+	uint32_t M;             /* rows of X and out */
+	uint32_t N;             /* output features */
+	uint32_t K;             /* input features (multiple of 128) */
+	enum go_dtype dt_out;   /* GO_DT_BF16 or GO_DT_FP32 */
+	float    global_scale;  /* global tensor scale (0.0f treated as 1.0f) */
+	uint64_t x_bf16_va;     /* BF16 [M, K] */
+	uint64_t w_fp4_va;      /* UINT8 [N, K/2] packed E2M1 (lo=even, hi=odd) */
+	uint64_t w_scale_va;    /* UINT8 [N, K/16] per-16 FP8_143 E4M3 micro-scales */
+	uint64_t out_va;        /* dt_out [M, N] */
+};
+
+/* Stream NVFP4 (E2M1 + per-16 E4M3 micro-scales) weight tiles through 48 MiB SRAM via
+ * go_dequant_nvfp4_bf16 and fire 4-DCORE MME BF16 GEMMs (X @ W^T). */
+GO_API go_sig_t go_emit_gemm_nvfp4_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_gemm_nvfp4_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps);
+
+/* ============================================================================
+ * Vision-Encoder (ViT / PatchEmbed / 3D MRoPE) Primitives for VLMs (v0.6)
+ * ============================================================================ */
+
+struct go_mrope_3d_cfg {
+	uint32_t seq_len;       /* number of tokens S */
+	uint32_t n_heads;       /* number of heads H_n */
+	uint32_t head_dim;      /* full head dimension D */
+	uint32_t rot_dim;       /* rotary dimension (<= head_dim, e.g. 64 for Qwen4-VL) */
+	float    rope_theta;    /* e.g. 1e7f (0.0f -> 1e6f) */
+	uint8_t  section[3];    /* [s0, s1, s2] summing to rot_dim/2 (e.g. {11, 11, 10}) */
+	int      interleaved;   /* 1 = Qwen4-VL interleaved, 0 = Qwen2.5-VL contiguous */
+	enum go_dtype dt;       /* GO_DT_FP32 or GO_DT_BF16 */
+	uint64_t x_va;          /* dt [S, H_n, D] */
+	uint64_t pos3d_va;      /* INT32 [3, S] (3 axes T, H, W of length S) */
+	uint64_t y_va;          /* dt [S, H_n, D] (may alias x_va for in-place) */
+};
+
+GO_API go_sig_t go_emit_mrope_3d(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_mrope_3d_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps);
+
+struct go_vit_block_cfg {
+	uint32_t n_tokens;      /* number of vision patch tokens */
+	uint32_t hidden_size;   /* C (e.g. 1152 for Qwen4-VL ViT) */
+	uint32_t n_heads;       /* H (e.g. 16 -> head_dim=72) */
+	uint32_t mlp_dim;       /* intermediate_size (e.g. 4304) */
+	float    eps;           /* LayerNorm eps (e.g. 1e-6f) */
+	uint64_t x_va;          /* BF16 [n_tokens, C] input */
+	uint64_t out_va;        /* BF16 [n_tokens, C] output (may alias x_va) */
+	uint64_t norm1_w_va;    /* BF16 [C] */
+	uint64_t norm1_b_va;    /* BF16 [C] */
+	uint64_t qkv_w_va;      /* BF16 [3*C, C] */
+	uint64_t qkv_b_va;      /* BF16 [3*C] */
+	uint64_t proj_w_va;     /* BF16 [C, C] */
+	uint64_t proj_b_va;     /* BF16 [C] */
+	uint64_t norm2_w_va;    /* BF16 [C] */
+	uint64_t norm2_b_va;    /* BF16 [C] */
+	uint64_t fc1_w_va;      /* BF16 [mlp_dim, C] */
+	uint64_t fc1_b_va;      /* BF16 [mlp_dim] */
+	uint64_t fc2_w_va;      /* BF16 [C, mlp_dim] */
+	uint64_t fc2_b_va;      /* BF16 [C] */
+	/* Optional 2D/3D rotary embeddings on ViT Q/K (set pos3d_va=0 to disable) */
+	uint64_t pos3d_va;      /* INT32 [3, n_tokens] or 0 */
+	uint32_t rope_rot_dim;  /* 0 -> head_dim */
+	float    rope_theta;    /* e.g. 10000.0f */
+	uint8_t  rope_section[3];
+};
+
+/* Emit a full Vision Transformer block (LayerNorm1 -> QKV MME+Bias -> optional RoPE ->
+ * Bidirectional MME-FA2 -> Proj MME+Bias+Res -> LayerNorm2 -> FC1+Bias -> GELU_tanh -> FC2+Bias+Res). */
+GO_API go_sig_t go_emit_vit_block(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_vit_block_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps,
+	double *flush_us_accum);
 
 /* ============================================================================
  * Asynchronous Dual-Stream Compute / Comm / DMA Overlap (v0.5)

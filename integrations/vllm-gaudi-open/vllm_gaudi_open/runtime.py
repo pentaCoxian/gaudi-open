@@ -130,6 +130,99 @@ class GoGemmCfg(ctypes.Structure):
     ]
 
 
+class GoFa2PrefillCfg(ctypes.Structure):
+    _fields_ = [
+        ("q_len", ctypes.c_uint32),
+        ("kv_len", ctypes.c_uint32),
+        ("start_pos", ctypes.c_uint32),
+        ("n_q_heads", ctypes.c_uint32),
+        ("n_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("scale", ctypes.c_float),
+        ("causal", ctypes.c_bool),
+        ("is_paged", ctypes.c_bool),
+        ("block_size", ctypes.c_uint32),
+        ("block_shift", ctypes.c_uint32),
+        ("num_blocks", ctypes.c_uint32),
+        ("max_blocks_per_seq", ctypes.c_uint32),
+        ("req_idx", ctypes.c_uint32),
+        ("q_va", ctypes.c_uint64),
+        ("k_va", ctypes.c_uint64),
+        ("v_va", ctypes.c_uint64),
+        ("block_table_va", ctypes.c_uint64),
+        ("o_va", ctypes.c_uint64),
+        ("tile_q", ctypes.c_uint32),
+        ("tile_kv", ctypes.c_uint32),
+        ("q_head_major", ctypes.c_int),
+        ("o_head_major", ctypes.c_int),
+        ("mask_mode", ctypes.c_int),
+        ("mask_va", ctypes.c_uint64),
+        ("mask_stride1", ctypes.c_uint32),
+        ("kv_dt", ctypes.c_int),
+        ("k_scale", ctypes.c_float),
+        ("v_scale", ctypes.c_float),
+    ]
+
+
+class GoMoePrefillFp8BlkCfg(ctypes.Structure):
+    _fields_ = [
+        ("M", ctypes.c_uint32),
+        ("N", ctypes.c_uint32),
+        ("K", ctypes.c_uint32),
+        ("n_experts", ctypes.c_uint32),
+        ("expert_idx", ctypes.c_uint32),
+        ("dt_out", ctypes.c_int),
+        ("x_bf16_va", ctypes.c_uint64),
+        ("w_fp8_va", ctypes.c_uint64),
+        ("w_sc_va", ctypes.c_uint64),
+        ("out_va", ctypes.c_uint64),
+    ]
+
+
+class GoMrope3dCfg(ctypes.Structure):
+    _fields_ = [
+        ("seq_len", ctypes.c_uint32),
+        ("n_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("rot_dim", ctypes.c_uint32),
+        ("rope_theta", ctypes.c_float),
+        ("section", ctypes.c_uint8 * 3),
+        ("interleaved", ctypes.c_int),
+        ("dt", ctypes.c_int),
+        ("x_va", ctypes.c_uint64),
+        ("pos3d_va", ctypes.c_uint64),
+        ("y_va", ctypes.c_uint64),
+    ]
+
+
+class GoVitBlockCfg(ctypes.Structure):
+    _fields_ = [
+        ("n_tokens", ctypes.c_uint32),
+        ("hidden_size", ctypes.c_uint32),
+        ("n_heads", ctypes.c_uint32),
+        ("mlp_dim", ctypes.c_uint32),
+        ("eps", ctypes.c_float),
+        ("x_va", ctypes.c_uint64),
+        ("out_va", ctypes.c_uint64),
+        ("norm1_w_va", ctypes.c_uint64),
+        ("norm1_b_va", ctypes.c_uint64),
+        ("qkv_w_va", ctypes.c_uint64),
+        ("qkv_b_va", ctypes.c_uint64),
+        ("proj_w_va", ctypes.c_uint64),
+        ("proj_b_va", ctypes.c_uint64),
+        ("norm2_w_va", ctypes.c_uint64),
+        ("norm2_b_va", ctypes.c_uint64),
+        ("fc1_w_va", ctypes.c_uint64),
+        ("fc1_b_va", ctypes.c_uint64),
+        ("fc2_w_va", ctypes.c_uint64),
+        ("fc2_b_va", ctypes.c_uint64),
+        ("pos3d_va", ctypes.c_uint64),
+        ("rope_rot_dim", ctypes.c_uint32),
+        ("rope_theta", ctypes.c_float),
+        ("rope_section", ctypes.c_uint8 * 3),
+    ]
+
+
 class GoTpcOp(ctypes.Structure):
     _fields_ = [
         ("tensors", GoTensorDesc * 16),
@@ -333,6 +426,56 @@ def _bind_lib(lib_path: str) -> ctypes.CDLL:
     ]
     lib.go_graph_stats.restype = None
 
+    lib.go_graph_maybe_flush.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(GoSig),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.go_graph_maybe_flush.restype = ctypes.c_int
+
+    lib.go_emit_flash_attn_prefill_mme.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(GoFa2PrefillCfg),
+        ctypes.POINTER(GoSig),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.go_emit_flash_attn_prefill_mme.restype = GoSig
+
+    lib.go_emit_moe_prefill_fp8_blk_mme.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(GoMoePrefillFp8BlkCfg),
+        ctypes.POINTER(GoSig),
+        ctypes.c_int,
+    ]
+    lib.go_emit_moe_prefill_fp8_blk_mme.restype = GoSig
+
+    lib.go_emit_mrope_3d.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(GoMrope3dCfg),
+        ctypes.POINTER(GoSig),
+        ctypes.c_int,
+    ]
+    lib.go_emit_mrope_3d.restype = GoSig
+
+    lib.go_emit_vit_block.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(GoVitBlockCfg),
+        ctypes.POINTER(GoSig),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.go_emit_vit_block.restype = GoSig
+
     return lib
 
 
@@ -510,10 +653,72 @@ class GaudiOpenDevice:
         return self.lib.go_emit_mme_grouped(self.graph, arr, len(cfgs), None, 0)
 
     def emit_tpc(self, kernel_name: str, op: GoTpcOp, dep: GoSig) -> GoSig:
+        if kernel_name not in self.kernels:
+            va = int(self.lib.go_load_kernel(self.handle, kernel_name.encode("utf-8")))
+            if va == 0:
+                raise RuntimeError(f"go_load_kernel({kernel_name!r}) failed")
+            self.kernels[kernel_name] = va
         kva = self.kernels[kernel_name]
         if dep.target:
             return self.lib.go_emit_tpc(self.graph, kva, ctypes.byref(op), ctypes.byref(dep), 1)
         return self.lib.go_emit_tpc(self.graph, kva, ctypes.byref(op), None, 0)
+
+    def emit_fa2_prefill(self, cfg: GoFa2PrefillCfg, dep: GoSig) -> GoSig:
+        fl = ctypes.c_double(0.0)
+        if dep.target:
+            return self.lib.go_emit_flash_attn_prefill_mme(
+                self.handle, self.graph, ctypes.byref(cfg), ctypes.byref(dep), 1, ctypes.byref(fl)
+            )
+        return self.lib.go_emit_flash_attn_prefill_mme(
+            self.handle, self.graph, ctypes.byref(cfg), None, 0, ctypes.byref(fl)
+        )
+
+    def emit_moe_prefill_fp8_blk(self, cfg: GoMoePrefillFp8BlkCfg, dep: GoSig) -> GoSig:
+        if dep.target:
+            return self.lib.go_emit_moe_prefill_fp8_blk_mme(
+                self.handle, self.graph, ctypes.byref(cfg), ctypes.byref(dep), 1
+            )
+        return self.lib.go_emit_moe_prefill_fp8_blk_mme(
+            self.handle, self.graph, ctypes.byref(cfg), None, 0
+        )
+
+    def emit_mrope_3d(self, cfg: GoMrope3dCfg, dep: GoSig) -> GoSig:
+        if dep.target:
+            return self.lib.go_emit_mrope_3d(self.handle, self.graph, ctypes.byref(cfg), ctypes.byref(dep), 1)
+        return self.lib.go_emit_mrope_3d(self.handle, self.graph, ctypes.byref(cfg), None, 0)
+
+    def emit_vit_block(self, cfg: GoVitBlockCfg, dep: GoSig) -> GoSig:
+        fl = ctypes.c_double(0.0)
+        if dep.target:
+            return self.lib.go_emit_vit_block(
+                self.handle, self.graph, ctypes.byref(cfg), ctypes.byref(dep), 1, ctypes.byref(fl)
+            )
+        return self.lib.go_emit_vit_block(
+            self.handle, self.graph, ctypes.byref(cfg), None, 0, ctypes.byref(fl)
+        )
+
+    def maybe_flush(
+        self,
+        sig: GoSig,
+        sob_limit: int = 900,
+        mon_gap_limit: int = 768,
+        force: int = 0,
+        timeout_sec: int = 60,
+    ) -> Tuple[GoSig, float]:
+        us = ctypes.c_double(0.0)
+        rc = self.lib.go_graph_maybe_flush(
+            self.handle,
+            self.graph,
+            ctypes.byref(sig),
+            int(sob_limit),
+            int(mon_gap_limit),
+            int(force),
+            int(timeout_sec),
+            ctypes.byref(us),
+        )
+        if rc < 0:
+            raise RuntimeError(f"go_graph_maybe_flush failed (rc={rc})")
+        return sig, float(us.value)
 
     def plan_exec(self, plan_ptr: int, timeout_sec: int = 60) -> float:
         us = ctypes.c_double(0.0)

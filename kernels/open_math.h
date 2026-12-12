@@ -201,6 +201,18 @@ static inline float64 go_reduce_max(float64 x)
 	return x;
 }
 
+static inline float64 go_reduce_min(float64 x)
+{
+	const float64 fz = 0.0f;
+	x = v_f32_min_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), fz));
+	x = v_f32_min_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), fz));
+	x = v_f32_min_b(x, v_f32_mov_group_b(x, 0xffffffff, GO_GSWAP, fz));
+	x = v_f32_min_b(x, v_f32_shuffle_b(x, go_shuf_xor(4u), 0, fz));
+	x = v_f32_min_b(x, v_f32_shuffle_b(x, go_shuf_xor(2u), 0, fz));
+	x = v_f32_min_b(x, v_f32_shuffle_b(x, go_shuf_xor(1u), 0, fz));
+	return x;
+}
+
 /* Pure-ALU scalar helpers (for RoPE & quantized block headers, 0 LUTs, 0 hw div!) */
 static inline float go_u32_as_f32(unsigned int u) { return *(float *)&u; }
 static inline unsigned int go_f32_as_u32(float f) { return *(unsigned int *)&f; }
@@ -418,6 +430,33 @@ static inline float64 go_pack_s4_from4(float64 x0, float64 x1, float64 x2, float
 	out         = v_f32_mov_dual_group_all_b(r2, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), out);
 	out         = v_f32_mov_dual_group_all_b(r3, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 3), out);
 	return out;
+}
+
+/* Pure-ALU vectorized NVFP4 (E2M1: 0, 0.5, 1, 1.5, 2, 3, 4, 6) decode (lookup=0) */
+static inline float64 go_fp4_e2m1_to_f32_v(uint64 nib)
+{
+	const uint64 sign_bits = (nib & 8u) << 28;
+	const uint64 exp2      = (nib >> 1) & 3u;
+	const uint64 mant1     = nib & 1u;
+	const uint64 norm_bits = ((exp2 + 126u) << 23) | (mant1 << 22);
+	const uint64 sub_bits  = v_u32_sel_eq_u32_b(mant1, 0u, (uint64)0u, (uint64)0x3F000000u);
+	const uint64 mag_bits  = v_u32_sel_eq_u32_b(exp2, 0u, sub_bits, norm_bits);
+	const uint64 u         = sign_bits | mag_bits;
+	return *(float64 *)&u;
+}
+
+/* Pure-ALU scalar FP8_143 (E4M3FN, bias=7) decode for block micro-scales */
+static inline float go_fp8_143_to_f32_s(unsigned int b)
+{
+	const unsigned int sign = (b & 0x80u) << 24;
+	const unsigned int exp4 = (b >> 3) & 0xFu;
+	const unsigned int mant = b & 0x7u;
+	if (exp4 == 0u) {
+		float v = (float)mant * (1.0f / 512.0f);
+		return (sign != 0u) ? -v : v;
+	}
+	const unsigned int u = sign | ((exp4 + 120u) << 23) | (mant << 20);
+	return go_u32_as_f32(u);
 }
 
 #endif /* OPEN_MATH_H */

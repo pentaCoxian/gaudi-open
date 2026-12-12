@@ -410,7 +410,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.5.0";
+	return "0.6.0";
 }
 
 GO_API const char *go_last_error(void)
@@ -2371,6 +2371,409 @@ GO_API go_sig_t go_emit_moe_prefill_fp8_blk_mme(
 	mc.base_c = cfg->out_va;
 	mc.split_k = 1;
 	return go_emit_mme(g, &mc, &s, 1);
+}
+
+/* ============================================================================
+ * Native Hardware FP8_143 & NVFP4 (E2M1 + E4M3) MME GEMM Helpers (v0.6)
+ * ============================================================================ */
+
+GO_API go_sig_t go_emit_gemm_fp8_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_gemm_fp8_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->M == 0 || cfg->N == 0 || cfg->K == 0 ||
+	    !cfg->x_va || !cfg->w_fp8_va || !cfg->w_scale_va || !cfg->out_va) {
+		set_last_error("invalid go_gemm_fp8_cfg arguments");
+		return zero_sig;
+	}
+	uint64_t k_qfp8 = go_load_kernel(dev, "go_quant_fp8_143_row");
+	if (!k_qfp8) return zero_sig;
+
+	uint64_t x_fp8_va = cfg->x_va;
+	uint64_t x_sc_va  = cfg->x_scale_va;
+	go_sig_t s_q = zero_sig;
+	const go_sig_t *mme_deps = deps;
+	int mme_ndeps = n_deps;
+
+	const size_t x_fp8_bytes = (size_t)cfg->M * (size_t)cfg->K;
+	const size_t x_sc_bytes  = (size_t)cfg->M * 4u;
+	const size_t tmp_bytes   = (size_t)cfg->M * (size_t)cfg->N * 4u;
+
+	if (cfg->dt_x != GO_DT_FP8_143) {
+		x_fp8_va = go_scratch_alloc(dev, x_fp8_bytes, 256);
+		if (!x_sc_va) x_sc_va = go_scratch_alloc(dev, x_sc_bytes, 256);
+		if (!x_fp8_va || !x_sc_va) {
+			set_last_error("go_emit_gemm_fp8_mme scratch alloc failed");
+			return zero_sig;
+		}
+		struct go_tpc_op qop;
+		memset(&qop, 0, sizeof(qop));
+		qop.tensors[0] = go_mk_td(cfg->x_va, cfg->dt_x, cfg->K, cfg->M, 1, 1);
+		qop.tensors[1] = go_mk_td(x_fp8_va,  GO_DT_UINT8, cfg->K, cfg->M, 1, 1);
+		qop.tensors[2] = go_mk_td(x_sc_va,   GO_DT_FP32,  1,      cfg->M, 1, 1);
+		qop.tensors[3] = qop.tensors[2];
+		qop.n_tensors  = 4;
+		qop.srf[0]     = cfg->K;
+		qop.srf[1]     = (cfg->dt_x == GO_DT_BF16) ? 1u : 0u;
+		qop.srf[2]     = 0u; /* mode 0: quantize */
+		qop.grid[0]    = cfg->M;
+		qop.grid[1]    = 1;
+		s_q = go_emit_tpc(g, k_qfp8, &qop, deps, n_deps);
+		if (!s_q.target) return zero_sig;
+		mme_deps  = &s_q;
+		mme_ndeps = 1;
+	} else if (!x_sc_va) {
+		set_last_error("go_emit_gemm_fp8_mme requires x_scale_va when dt_x == GO_DT_FP8_143");
+		return zero_sig;
+	}
+
+	uint64_t tmp_f32_va = go_scratch_alloc(dev, tmp_bytes, 256);
+	if (!tmp_f32_va) {
+		set_last_error("go_emit_gemm_fp8_mme MME output scratch alloc failed");
+		return zero_sig;
+	}
+
+	struct go_gemm_cfg mc;
+	memset(&mc, 0, sizeof(mc));
+	mc.M = cfg->M; mc.N = cfg->N; mc.K = cfg->K; mc.batch = 1;
+	mc.dt_in   = GO_DT_FP8_143;
+	mc.dt_out  = GO_DT_FP32;
+	mc.trans_a = false;
+	mc.trans_b = true;
+	mc.base_a  = x_fp8_va;
+	mc.base_b  = cfg->w_fp8_va;
+	mc.base_c  = tmp_f32_va;
+	mc.split_k = 1;
+	go_sig_t s_mme = go_emit_mme(g, &mc, mme_deps, mme_ndeps);
+	if (!s_mme.target) return zero_sig;
+
+	struct go_tpc_op sop;
+	memset(&sop, 0, sizeof(sop));
+	sop.tensors[0] = go_mk_td(tmp_f32_va,      GO_DT_FP32, cfg->N, cfg->M, 1, 1);
+	sop.tensors[1] = go_mk_td(x_sc_va,         GO_DT_FP32, 1,      cfg->M, 1, 1);
+	sop.tensors[2] = go_mk_td(cfg->w_scale_va, GO_DT_FP32, cfg->w_per_channel ? cfg->N : 1u, 1, 1, 1);
+	sop.tensors[3] = go_mk_td(cfg->out_va,
+				  (cfg->dt_out == GO_DT_BF16) ? GO_DT_BF16 : GO_DT_FP32,
+				  cfg->N, cfg->M, 1, 1);
+	sop.n_tensors  = 4;
+	sop.srf[0]     = cfg->N;
+	sop.srf[1]     = ((cfg->dt_out == GO_DT_BF16) ? 2u : 0u) | (cfg->w_per_channel ? 4u : 0u);
+	sop.srf[2]     = 1u; /* mode 1: post-MME scale */
+	sop.grid[0]    = cfg->M;
+	sop.grid[1]    = 1;
+	return go_emit_tpc(g, k_qfp8, &sop, &s_mme, 1);
+}
+
+GO_API go_sig_t go_emit_gemm_nvfp4_mme(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_gemm_nvfp4_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->M == 0 || cfg->N == 0 || cfg->K == 0 || (cfg->K % 128u) != 0 ||
+	    !cfg->x_bf16_va || !cfg->w_fp4_va || !cfg->w_scale_va || !cfg->out_va) {
+		set_last_error("invalid go_gemm_nvfp4_cfg arguments (K must be multiple of 128)");
+		return zero_sig;
+	}
+	uint64_t k_dq = go_load_kernel(dev, "go_dequant_nvfp4_bf16");
+	if (!k_dq) return zero_sig;
+
+	const float gscale = (cfg->global_scale == 0.0f) ? 1.0f : cfg->global_scale;
+	const size_t w_bf16_bytes = (size_t)cfg->N * (size_t)cfg->K * 2u;
+	const size_t sram_cap = (size_t)(dev->sram_end - dev->sram_base);
+	uint64_t w_bf16_va = 0;
+	if (w_bf16_bytes + 4096u <= sram_cap) {
+		go_sram_reset(dev);
+		w_bf16_va = go_sram_alloc(dev, w_bf16_bytes, 256);
+	}
+	if (!w_bf16_va) w_bf16_va = go_scratch_alloc(dev, w_bf16_bytes, 256);
+	if (!w_bf16_va) {
+		set_last_error("go_emit_gemm_nvfp4_mme temp weight alloc failed");
+		return zero_sig;
+	}
+
+	struct go_tpc_op dq;
+	memset(&dq, 0, sizeof(dq));
+	dq.tensors[0] = go_mk_td(cfg->w_fp4_va,   GO_DT_UINT8, cfg->K / 2u,  cfg->N, 1, 1);
+	dq.tensors[1] = go_mk_td(cfg->w_scale_va, GO_DT_UINT8, cfg->K / 16u, cfg->N, 1, 1);
+	dq.tensors[2] = go_mk_td(w_bf16_va,       GO_DT_BF16,  cfg->K,       cfg->N, 1, 1);
+	dq.n_tensors  = 3;
+	dq.srf[0]     = cfg->K;
+	dq.srf[1]     = 0u; /* n0 */
+	dq.srf[2]     = 0u; /* k0 */
+	dq.srf[3]     = go_f32_bits_local(gscale);
+	dq.grid[0]    = cfg->N;
+	dq.grid[1]    = 1;
+	go_sig_t s = go_emit_tpc(g, k_dq, &dq, deps, n_deps);
+	if (!s.target) return zero_sig;
+
+	struct go_gemm_cfg mc;
+	memset(&mc, 0, sizeof(mc));
+	mc.M = cfg->M; mc.N = cfg->N; mc.K = cfg->K; mc.batch = 1;
+	mc.dt_in   = GO_DT_BF16;
+	mc.dt_out  = (cfg->dt_out == GO_DT_BF16) ? GO_DT_BF16 : GO_DT_FP32;
+	mc.trans_a = false;
+	mc.trans_b = true;
+	mc.base_a  = cfg->x_bf16_va;
+	mc.base_b  = w_bf16_va;
+	mc.base_c  = cfg->out_va;
+	mc.split_k = 1;
+	return go_emit_mme(g, &mc, &s, 1);
+}
+
+/* ============================================================================
+ * Vision-Encoder (ViT / PatchEmbed / 3D MRoPE) Primitives for VLMs (v0.6)
+ * ============================================================================ */
+
+GO_API go_sig_t go_emit_mrope_3d(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_mrope_3d_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->seq_len == 0 || cfg->n_heads == 0 || cfg->head_dim == 0 ||
+	    !cfg->x_va || !cfg->pos3d_va || !cfg->y_va) {
+		set_last_error("invalid go_mrope_3d_cfg arguments");
+		return zero_sig;
+	}
+	uint64_t k_mr = go_load_kernel(dev, "go_mrope_3d");
+	if (!k_mr) return zero_sig;
+
+	const uint32_t rot_dim = (cfg->rot_dim && cfg->rot_dim <= cfg->head_dim) ? cfg->rot_dim : cfg->head_dim;
+	const float theta = (cfg->rope_theta > 0.0f) ? cfg->rope_theta : 1000000.0f;
+	uint32_t s0 = cfg->section[0], s1 = cfg->section[1], s2 = cfg->section[2];
+	if (s0 + s1 + s2 == 0u) {
+		s0 = rot_dim / 2u; s1 = 0u; s2 = 0u;
+	}
+	const uint32_t sec_packed = (s0 & 0xFFu) | ((s1 & 0xFFu) << 8) | ((s2 & 0xFFu) << 16)
+				  | ((cfg->interleaved ? 1u : 0u) << 24);
+
+	struct go_tpc_op op;
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(cfg->x_va,     cfg->dt,     cfg->head_dim, cfg->n_heads, cfg->seq_len, 1);
+	op.tensors[1] = go_mk_td(cfg->pos3d_va, GO_DT_INT32, cfg->seq_len,  3,            1,            1);
+	op.tensors[2] = go_mk_td(cfg->y_va,     cfg->dt,     cfg->head_dim, cfg->n_heads, cfg->seq_len, 1);
+	op.n_tensors  = 3;
+	op.srf[0]     = rot_dim;
+	op.srf[1]     = go_f32_bits_local(theta);
+	op.srf[2]     = sec_packed;
+	op.srf[3]     = (cfg->dt == GO_DT_BF16) ? 1u : 0u;
+	op.grid[0]    = cfg->n_heads;
+	op.grid[1]    = cfg->seq_len;
+	return go_emit_tpc(g, k_mr, &op, deps, n_deps);
+}
+
+GO_API go_sig_t go_emit_vit_block(
+	go_device_t *dev,
+	go_graph_t *g,
+	const struct go_vit_block_cfg *cfg,
+	const go_sig_t *deps,
+	int n_deps,
+	double *flush_us_accum)
+{
+	go_sig_t zero_sig = { 0, 0 };
+	if (!dev || !g || !cfg || cfg->n_tokens == 0 || cfg->hidden_size == 0 ||
+	    cfg->n_heads == 0 || (cfg->hidden_size % cfg->n_heads) != 0 || cfg->mlp_dim == 0) {
+		set_last_error("invalid go_vit_block_cfg arguments");
+		return zero_sig;
+	}
+	uint64_t k_vit  = go_load_kernel(dev, "go_vit_ops");
+	uint64_t k_cast = go_load_kernel(dev, "go_cast_f32_bf16");
+	if (!k_vit || !k_cast) return zero_sig;
+
+	const uint32_t N = cfg->n_tokens;
+	const uint32_t C = cfg->hidden_size;
+	const uint32_t H = cfg->n_heads;
+	const uint32_t D = C / H;
+	const uint32_t M = cfg->mlp_dim;
+	const float eps  = (cfg->eps > 0.0f) ? cfg->eps : 1e-6f;
+	const uint32_t dt_bf16 = 1u << 4;
+
+	uint64_t ln_va   = go_scratch_alloc(dev, (size_t)N * C * 2u, 256);
+	uint64_t qkv_va  = go_scratch_alloc(dev, (size_t)N * 3u * C * 2u, 256);
+	uint64_t q_va    = go_scratch_alloc(dev, (size_t)N * C * 4u, 256);
+	uint64_t k_va    = go_scratch_alloc(dev, (size_t)N * C * 2u, 256);
+	uint64_t k_tr_va = cfg->pos3d_va ? go_scratch_alloc(dev, (size_t)N * C * 2u, 256) : k_va;
+	uint64_t v_va    = go_scratch_alloc(dev, (size_t)N * C * 2u, 256);
+	uint64_t o_f32   = go_scratch_alloc(dev, (size_t)N * C * 4u, 256);
+	uint64_t o_bf16  = go_scratch_alloc(dev, (size_t)N * C * 2u, 256);
+	uint64_t h1_va   = go_scratch_alloc(dev, (size_t)N * C * 2u, 256);
+	uint64_t fc1_va  = go_scratch_alloc(dev, (size_t)N * M * 2u, 256);
+	if (!ln_va || !qkv_va || !q_va || !k_va || !k_tr_va || !v_va || !o_f32 || !o_bf16 || !h1_va || !fc1_va) {
+		set_last_error("go_emit_vit_block scratch alloc failed");
+		return zero_sig;
+	}
+
+	/* 1. LayerNorm1(x) -> ln_va */
+	struct go_tpc_op op;
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(cfg->x_va,       GO_DT_BF16, C, N, 1, 1);
+	op.tensors[1] = go_mk_td(cfg->norm1_w_va, GO_DT_BF16, C, 1, 1, 1);
+	op.tensors[2] = go_mk_td(cfg->norm1_b_va, GO_DT_BF16, C, 1, 1, 1);
+	op.tensors[3] = go_mk_td(ln_va,           GO_DT_BF16, C, N, 1, 1);
+	op.n_tensors = 4; op.srf[0] = C; op.srf[1] = go_f32_bits_local(eps); op.srf[2] = 0u | dt_bf16;
+	op.grid[0] = N; op.grid[1] = 1;
+	go_sig_t s = go_emit_tpc(g, k_vit, &op, deps, n_deps);
+	if (!s.target) return zero_sig;
+
+	/* 2. QKV = ln1 @ qkv_w^T -> qkv_va, then + qkv_b in-place */
+	struct go_gemm_cfg mc;
+	memset(&mc, 0, sizeof(mc));
+	mc.M = N; mc.N = 3u * C; mc.K = C; mc.batch = 1;
+	mc.dt_in = GO_DT_BF16; mc.dt_out = GO_DT_BF16; mc.trans_b = true;
+	mc.base_a = ln_va; mc.base_b = cfg->qkv_w_va; mc.base_c = qkv_va; mc.split_k = 1;
+	s = go_emit_mme(g, &mc, &s, 1);
+	if (!s.target) return zero_sig;
+
+	if (cfg->qkv_b_va) {
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(qkv_va,        GO_DT_BF16, 3u * C, N, 1, 1);
+		op.tensors[1] = go_mk_td(cfg->qkv_b_va, GO_DT_BF16, 3u * C, 1, 1, 1);
+		op.tensors[2] = op.tensors[0];
+		op.tensors[3] = op.tensors[0];
+		op.n_tensors = 4; op.srf[0] = 3u * C; op.srf[1] = 0u; op.srf[2] = 2u | dt_bf16;
+		op.grid[0] = N; op.grid[1] = 1;
+		s = go_emit_tpc(g, k_vit, &op, &s, 1);
+		if (!s.target) return zero_sig;
+	}
+
+	/* 3. Split QKV -> Q [D,H,N] f32, K [D,N,H] (or [D,H,N] if RoPE), V [D,N,H] bf16 */
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(qkv_va, GO_DT_BF16, 3u * C, N, 1, 1);
+	op.tensors[1] = go_mk_td(q_va,   GO_DT_FP32, D,      H, N, 1);
+	op.tensors[2] = cfg->pos3d_va
+		? go_mk_td(k_va, GO_DT_BF16, D, H, N, 1)
+		: go_mk_td(k_va, GO_DT_BF16, D, N, H, 1);
+	op.tensors[3] = go_mk_td(v_va,   GO_DT_BF16, D, N, H, 1);
+	op.n_tensors = 4;
+	op.srf[0] = D;
+	op.srf[1] = H | (cfg->pos3d_va ? (1u << 16) : 0u);
+	op.srf[2] = 4u | dt_bf16;
+	op.grid[0] = N; op.grid[1] = 1;
+	s = go_emit_tpc(g, k_vit, &op, &s, 1);
+	if (!s.target) return zero_sig;
+
+	/* Optional 2D/3D ViT RoPE on Q and K */
+	if (cfg->pos3d_va) {
+		struct go_mrope_3d_cfg mr;
+		memset(&mr, 0, sizeof(mr));
+		mr.seq_len = N; mr.n_heads = H; mr.head_dim = D;
+		mr.rot_dim = cfg->rope_rot_dim ? cfg->rope_rot_dim : D;
+		mr.rope_theta = (cfg->rope_theta > 0.0f) ? cfg->rope_theta : 10000.0f;
+		mr.section[0] = cfg->rope_section[0];
+		mr.section[1] = cfg->rope_section[1];
+		mr.section[2] = cfg->rope_section[2];
+		mr.interleaved = 0;
+		mr.dt = GO_DT_FP32; mr.x_va = q_va; mr.pos3d_va = cfg->pos3d_va; mr.y_va = q_va;
+		go_sig_t sq = go_emit_mrope_3d(dev, g, &mr, &s, 1);
+		mr.dt = GO_DT_BF16; mr.x_va = k_va; mr.y_va = k_va;
+		go_sig_t sk = go_emit_mrope_3d(dev, g, &mr, &s, 1);
+		if (!sq.target || !sk.target) return zero_sig;
+		/* Transpose K [D, H, N] -> k_tr_va [D, N, H] */
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(k_va,    GO_DT_BF16, D, H, N, 1);
+		op.tensors[1] = op.tensors[0];
+		op.tensors[2] = op.tensors[0];
+		op.tensors[3] = go_mk_td(k_tr_va, GO_DT_BF16, D, N, H, 1);
+		op.n_tensors = 4; op.srf[0] = D; op.srf[1] = H; op.srf[2] = 5u | dt_bf16;
+		op.grid[0] = N; op.grid[1] = 1;
+		go_sig_t d2[2] = { sq, sk };
+		s = go_emit_tpc(g, k_vit, &op, d2, 2);
+		if (!s.target) return zero_sig;
+	}
+
+	/* 4. Bidirectional MME-Tiled SRAM FlashAttention-2 (is_causal=0) */
+	struct go_fa2_prefill_cfg fa;
+	memset(&fa, 0, sizeof(fa));
+	fa.q_len = N; fa.kv_len = N; fa.n_q_heads = H; fa.n_kv_heads = H; fa.head_dim = D;
+	fa.scale = 1.0f / sqrtf((float)D);
+	fa.causal = 0;
+	fa.q_head_major = 0;
+	fa.q_va = q_va; fa.k_va = k_tr_va; fa.v_va = v_va; fa.o_va = o_f32;
+	s = go_emit_flash_attn_prefill_mme(dev, g, &fa, &s, 1, flush_us_accum);
+	if (!s.target) return zero_sig;
+
+	/* 5. Cast O_f32 -> O_bf16, Proj MME + bias + residual -> h1_va */
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(o_f32,  GO_DT_FP32, C, N, 1, 1);
+	op.tensors[1] = go_mk_td(o_bf16, GO_DT_BF16, C, N, 1, 1);
+	op.n_tensors = 2; op.srf[0] = C; op.grid[0] = N; op.grid[1] = 1;
+	s = go_emit_tpc(g, k_cast, &op, &s, 1);
+	if (!s.target) return zero_sig;
+
+	mc.M = N; mc.N = C; mc.K = C;
+	mc.base_a = o_bf16; mc.base_b = cfg->proj_w_va; mc.base_c = ln_va;
+	s = go_emit_mme(g, &mc, &s, 1);
+	if (!s.target) return zero_sig;
+
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(ln_va,          GO_DT_BF16, C, N, 1, 1);
+	op.tensors[1] = go_mk_td(cfg->proj_b_va, GO_DT_BF16, C, 1, 1, 1);
+	op.tensors[2] = go_mk_td(cfg->x_va,      GO_DT_BF16, C, N, 1, 1);
+	op.tensors[3] = go_mk_td(h1_va,          GO_DT_BF16, C, N, 1, 1);
+	op.n_tensors = 4; op.srf[0] = C; op.srf[1] = 1u; op.srf[2] = 2u | dt_bf16;
+	op.grid[0] = N; op.grid[1] = 1;
+	s = go_emit_tpc(g, k_vit, &op, &s, 1);
+	if (!s.target) return zero_sig;
+
+	/* 6. LayerNorm2(h1) -> ln_va */
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(h1_va,           GO_DT_BF16, C, N, 1, 1);
+	op.tensors[1] = go_mk_td(cfg->norm2_w_va, GO_DT_BF16, C, 1, 1, 1);
+	op.tensors[2] = go_mk_td(cfg->norm2_b_va, GO_DT_BF16, C, 1, 1, 1);
+	op.tensors[3] = go_mk_td(ln_va,           GO_DT_BF16, C, N, 1, 1);
+	op.n_tensors = 4; op.srf[0] = C; op.srf[1] = go_f32_bits_local(eps); op.srf[2] = 0u | dt_bf16;
+	op.grid[0] = N; op.grid[1] = 1;
+	s = go_emit_tpc(g, k_vit, &op, &s, 1);
+	if (!s.target) return zero_sig;
+
+	/* 7. FC1 MME + bias -> GELU_tanh -> FC2 MME + bias + h1 residual -> out_va */
+	mc.M = N; mc.N = M; mc.K = C;
+	mc.base_a = ln_va; mc.base_b = cfg->fc1_w_va; mc.base_c = fc1_va;
+	s = go_emit_mme(g, &mc, &s, 1);
+	if (!s.target) return zero_sig;
+
+	if (cfg->fc1_b_va) {
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = go_mk_td(fc1_va,        GO_DT_BF16, M, N, 1, 1);
+		op.tensors[1] = go_mk_td(cfg->fc1_b_va, GO_DT_BF16, M, 1, 1, 1);
+		op.tensors[2] = op.tensors[0];
+		op.tensors[3] = op.tensors[0];
+		op.n_tensors = 4; op.srf[0] = M; op.srf[1] = 0u; op.srf[2] = 2u | dt_bf16;
+		op.grid[0] = N; op.grid[1] = 1;
+		s = go_emit_tpc(g, k_vit, &op, &s, 1);
+		if (!s.target) return zero_sig;
+	}
+
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(fc1_va, GO_DT_BF16, M, N, 1, 1);
+	op.tensors[1] = op.tensors[0]; op.tensors[2] = op.tensors[0]; op.tensors[3] = op.tensors[0];
+	op.n_tensors = 4; op.srf[0] = M; op.srf[1] = 0u; op.srf[2] = 1u | dt_bf16;
+	op.grid[0] = N; op.grid[1] = 1;
+	s = go_emit_tpc(g, k_vit, &op, &s, 1);
+	if (!s.target) return zero_sig;
+
+	mc.M = N; mc.N = C; mc.K = M;
+	mc.base_a = fc1_va; mc.base_b = cfg->fc2_w_va; mc.base_c = ln_va;
+	s = go_emit_mme(g, &mc, &s, 1);
+	if (!s.target) return zero_sig;
+
+	memset(&op, 0, sizeof(op));
+	op.tensors[0] = go_mk_td(ln_va,         GO_DT_BF16, C, N, 1, 1);
+	op.tensors[1] = go_mk_td(cfg->fc2_b_va, GO_DT_BF16, C, 1, 1, 1);
+	op.tensors[2] = go_mk_td(h1_va,         GO_DT_BF16, C, N, 1, 1);
+	op.tensors[3] = go_mk_td(cfg->out_va,   GO_DT_BF16, C, N, 1, 1);
+	op.n_tensors = 4; op.srf[0] = C; op.srf[1] = 1u; op.srf[2] = 2u | dt_bf16;
+	op.grid[0] = N; op.grid[1] = 1;
+	return go_emit_tpc(g, k_vit, &op, &s, 1);
 }
 
 /* ============================================================================
