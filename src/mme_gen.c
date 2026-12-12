@@ -487,8 +487,9 @@ static int append_box_descs(const struct mme_gemm_cfg *cfg,
 	 *    (b) If k_bytes <= 4096 (e.g. 4096x4096x4096 FP8 or K<=2048 BF16): M-inner 2D macro-tiles
 	 *        (4 M-tiles x 4 N-tiles) with 4x B-SB reuse (and 2D dual SB reuse when k_bytes<=2048)! */
 	if (geom == MME_GEOM_2X2 && !cfg->trans_a && b_len == 1 && m_tiles >= 2 && n_tiles >= 2) {
-		if (k_bytes > 4096u) {
-			/* K-chunked on-chip accumulation: 512x512 macro-tiles (2x2 tiles = 4 EU accumulators) */
+		if (k_bytes > 4096u || (elem_in == 1 && k_bytes > 2048u && m_len >= 1024u && n_len >= 1024u)) {
+			/* K-chunked on-chip accumulation: 512x512 macro-tiles (2x2 tiles = 4 EU accumulators)
+			 * with 2D dual A+B SB reuse (k_bytes_chunk = 2048 B -> m_tiles*2048 = 4096 B <= 4096 B)! */
 			const uint32_t k_chunk = 2048u / elem_in; /* 1024 BF16, 2048 FP8 */
 			const uint32_t macro_m = 2u * tile_m;     /* 512 */
 			const uint32_t macro_n = 2u * tile_n;     /* 512 */
@@ -515,8 +516,13 @@ static int append_box_descs(const struct mme_gemm_cfg *cfg,
 			}
 			return 0;
 		} else {
-			/* Single-pass K with 2D M-inner B-SB reuse (4 M-tiles x up to 4 N-tiles per desc) */
-			const uint32_t macro_m = 4u * tile_m; /* 1024 rows = 4x B reuse */
+			/* Single-pass K with 2D dual A+B SB reuse whenever m_tiles * k_bytes <= 4096 B:
+			 *  - k_bytes <= 1024: 4 M-tiles (1024) x 4 N-tiles (1024) -> 4x A+B dual reuse
+			 *  - k_bytes <= 2048: 2 M-tiles (512)  x 4 N-tiles (1024) -> 2x B + 4x A dual reuse!
+			 *  - k_bytes <= 4096: 4 M-tiles (1024) x 8 N-tiles (2048) -> 4x B reuse */
+			const uint32_t max_m_dual = (k_bytes > 0 && k_bytes <= 2048u) ? (4096u / k_bytes) : 4u;
+			const uint32_t m_fac = (max_m_dual >= 4u) ? 4u : ((max_m_dual >= 2u) ? 2u : 4u);
+			const uint32_t macro_m = m_fac * tile_m;
 			const uint32_t macro_n = (k_bytes <= 2048u ? 4u : 8u) * tile_n;
 			for (uint32_t ms = 0; ms < m_len; ms += macro_m) {
 				uint32_t ml = (m_len - ms < macro_m) ? (m_len - ms) : macro_m;

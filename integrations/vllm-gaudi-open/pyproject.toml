@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-gaudi-open"
-version = "0.6.0"
+version = "0.6.1"
 description = "Generic Open-Source Gaudi2 Platform Plugin for vLLM backed by libgaudi_open.so (zero SynapseAI)"
 requires-python = ">=3.10"
 dependencies = ["numpy", "safetensors"]
@@ -17,4 +17,4 @@ where = ["."]
 include = ["vllm_gaudi_open*"]
 
 [tool.setuptools.package-data]
-vllm_gaudi_open = ["*.so"]
+vllm_gaudi_open = ["*.so", "hybrid_kernels/*.bin"]

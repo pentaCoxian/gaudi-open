@@ -37,3 +37,28 @@ def register() -> str | None:
     if not find_gaudi_open_lib():
         return None
     return "vllm_gaudi_open.platform.GaudiOpenPlatform"
+
+
+from .compiled_hybrid import (  # noqa: E402
+    CompiledHybridLLM,
+    CompletionOutput,
+    HybridEngineStats,
+    OpenTokenizer,
+    RequestOutput,
+    SamplingParams,
+    audit_loaded_libs,
+    chat_wrap,
+)
+
+__all__ = [
+    "find_gaudi_open_lib",
+    "register",
+    "CompiledHybridLLM",
+    "CompletionOutput",
+    "HybridEngineStats",
+    "OpenTokenizer",
+    "RequestOutput",
+    "SamplingParams",
+    "audit_loaded_libs",
+    "chat_wrap",
+]

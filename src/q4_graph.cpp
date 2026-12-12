@@ -3,6 +3,7 @@
  */
 #include "q4_graph.h"
 
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,34 +135,96 @@ struct q4_sig q4_emit_mme_grouped(struct q4_builder *b,
 	}
 	uint32_t sob = alloc_sob(b);
 	if (b->error_code) return (struct q4_sig){ 0, 0 };
-	uint64_t load[2] = { 0, 0 };
-	int last_for_pair[2] = { -1, -1 };
-	int assign[512];
+
+	/* 1. Split large experts (e.g. always-on shared expert M=1024/4096) across both MME pairs! */
+	struct mme_gemm_cfg work[528];
+	int n_work = 0;
 	for (int i = 0; i < n_cfgs; i++) {
-		int p = (load[0] <= load[1]) ? 0 : 1;
-		load[p] += (uint64_t)cfgs[i].M * cfgs[i].N;
-		assign[i] = p;
-		last_for_pair[p] = i;
+		struct mme_gemm_cfg c = cfgs[i];
+		if (c.M >= 256u && !c.trans_a && c.batch <= 1u && n_work + 2 <= 528) {
+			uint32_t m0 = ((c.M / 2u) + 127u) & ~127u;
+			if (m0 == 0u || m0 >= c.M) m0 = c.M / 2u;
+			uint32_t m1 = c.M - m0;
+			struct mme_gemm_cfg c0 = c;
+			c0.M = m0;
+			struct mme_gemm_cfg c1 = c;
+			c1.M = m1;
+			c1.base_a += (uint64_t)m0 * c.K * mme_dtype_bytes(c.dt_in);
+			c1.base_c += (uint64_t)m0 * c.N * mme_dtype_bytes(c.dt_out);
+			work[n_work++] = c0;
+			work[n_work++] = c1;
+		} else {
+			work[n_work++] = c;
+		}
 	}
 
+	/* 2. Sort descending by M (LPT load balance across Pair 0/1 + consecutive equal-M CB compression!) */
+	int order[528];
+	for (int i = 0; i < n_work; i++) order[i] = i;
+	std::sort(order, order + n_work, [&](int a, int b_idx) {
+		return work[a].M > work[b_idx].M;
+	});
+
+	uint64_t load[2] = { 0, 0 };
+	int last_for_pair[2] = { -1, -1 };
+	int assign[528];
+	for (int k = 0; k < n_work; k++) {
+		int idx = order[k];
+		int p = (load[0] <= load[1]) ? 0 : 1;
+		load[p] += (uint64_t)work[idx].M * work[idx].N;
+		assign[k] = p;
+		last_for_pair[p] = k;
+	}
+
+	/* 3. Emit with per-pair descriptor template cache (skips mme_plan_gemm on consecutive equal-M!) */
+	static thread_local struct mme_plan cached_plan[2];
+	struct mme_gemm_cfg cached_cfg[2];
+	bool has_cached[2] = { false, false };
 	bool waited[2] = { false, false };
 	uint32_t total_sigs = 0;
-	for (int i = 0; i < n_cfgs; i++) {
-		int p = assign[i];
-		struct mme_gemm_cfg cfg = cfgs[i];
+	for (int k = 0; k < n_work; k++) {
+		int p = assign[k];
+		struct mme_gemm_cfg cfg = work[order[k]];
 		cfg.force_pairs = 1;
 		cfg.sob_pair0 = sob;
 		cfg.sob_pair1 = sob;
 
-		struct mme_plan plan;
-		int rc = mme_plan_gemm(&cfg, &plan);
-		if (rc) {
-			b->error_code = rc;
-			snprintf(b->error_msg, sizeof(b->error_msg),
-				 "mme_plan_gemm(grouped[%d]) failed rc=%d (M=%u N=%u K=%u)",
-				 i, rc, cfg.M, cfg.N, cfg.K);
-			return (struct q4_sig){ 0, 0 };
+		bool hit = has_cached[p] &&
+			   cfg.M == cached_cfg[p].M && cfg.N == cached_cfg[p].N && cfg.K == cached_cfg[p].K &&
+			   cfg.batch == cached_cfg[p].batch &&
+			   cfg.dt_in == cached_cfg[p].dt_in && cfg.dt_out == cached_cfg[p].dt_out &&
+			   cfg.trans_a == cached_cfg[p].trans_a && cfg.trans_b == cached_cfg[p].trans_b &&
+			   cfg.geom == cached_cfg[p].geom &&
+			   cfg.bias_a == cached_cfg[p].bias_a && cfg.bias_b == cached_cfg[p].bias_b &&
+			   cfg.bias_out == cached_cfg[p].bias_out;
+		if (hit) {
+			uint64_t da = cfg.base_a - cached_cfg[p].base_a;
+			uint64_t db = cfg.base_b - cached_cfg[p].base_b;
+			uint64_t dc = cfg.base_c - cached_cfg[p].base_c;
+			for (int d = 0; d < cached_plan[p].pair[0].n_descs; d++) {
+				struct gd2_mme_desc *md = &cached_plan[p].pair[0].descs[d];
+				uint64_t va_a = (((uint64_t)md->base_a_hi << 32) | md->base_a_lo) + da;
+				uint64_t va_b = (((uint64_t)md->base_b_hi << 32) | md->base_b_lo) + db;
+				uint64_t va_c = (((uint64_t)md->base_cout0_hi << 32) | md->base_cout0_lo) + dc;
+				md->base_a_lo = (uint32_t)va_a;         md->base_a_hi = (uint32_t)(va_a >> 32);
+				md->base_b_lo = (uint32_t)va_b;         md->base_b_hi = (uint32_t)(va_b >> 32);
+				md->base_cout0_lo = (uint32_t)va_c;     md->base_cout0_hi = (uint32_t)(va_c >> 32);
+				md->base_cout1_lo = (uint32_t)va_c;     md->base_cout1_hi = (uint32_t)(va_c >> 32);
+			}
+			cached_cfg[p] = cfg;
+		} else {
+			int rc = mme_plan_gemm(&cfg, &cached_plan[p]);
+			if (rc) {
+				b->error_code = rc;
+				snprintf(b->error_msg, sizeof(b->error_msg),
+					 "mme_plan_gemm(grouped[%d]) failed rc=%d (M=%u N=%u K=%u)",
+					 k, rc, cfg.M, cfg.N, cfg.K);
+				return (struct q4_sig){ 0, 0 };
+			}
+			cached_cfg[p] = cfg;
+			has_cached[p] = true;
 		}
+
 		struct gd2_cb *cb = &b->cb[p];
 		b->q_used[p] = true;
 		if (!waited[p]) {
@@ -169,9 +232,20 @@ struct q4_sig q4_emit_mme_grouped(struct q4_builder *b,
 			emit_wait_deps(b, cb, fbase, deps, n_deps);
 			waited[p] = true;
 		}
-		bool is_last = (i == last_for_pair[p]);
-		mme_emit_pair_cb_chained(cb, &plan.pair[0], &b->prev_mme[p], &b->has_prev_mme[p], is_last);
-		total_sigs += mme_pair_signal_count(&plan.pair[0]);
+		bool is_last = (k == last_for_pair[p]);
+		if (hit && cached_plan[p].pair[0].n_descs == 1 && b->has_prev_mme[p]) {
+			/* Fast path: identical shape & single descriptor -> emit ONLY 4 base-addr qwords + CMD! */
+			const struct gd2_mme_desc *md = &cached_plan[p].pair[0].descs[0];
+			gd2_pk_wreg_bulk(cb, GD2_MME_REG_DESC_BASE, (const uint32_t *)md, 4u, true, false);
+			gd2_pk_wreg32(cb, GD2_MME_REG_CMD, 0x000003FFu, true, is_last);
+			if (is_last)
+				gd2_pk_nop(cb, true, true);
+			memcpy(&b->prev_mme[p], md, 32u);
+			total_sigs += (md->sync_obj_dw0 & 0x40u) ? 1u : 0u;
+		} else {
+			mme_emit_pair_cb_chained(cb, &cached_plan[p].pair[0], &b->prev_mme[p], &b->has_prev_mme[p], is_last);
+			total_sigs += mme_pair_signal_count(&cached_plan[p].pair[0]);
+		}
 		b->n_mme_ops++;
 	}
 	b->mons_since_mme = 0;

@@ -2,6 +2,27 @@
 
 All notable changes to `gaudi-open` are documented in this file.
 
+## [0.6.1] - 2026-12-12
+
+Full-silicon performance release pushing `libgaudi_open.so` (ABI `0x000601`) and `vllm-gaudi-open` to **96.9% BF16 MME peak (`418.8 TFLOPS`), 96.7% FP8_143 MME peak (`836.6 TFLOPS`), and 93.9% HBM2E peak (`2,300.5 GB/s`)** on Intel Gaudi2 (HL-225), with a compiled AOT `.gplan` Hybrid Engine (`CompiledHybridLLM`) delivering up to **1.71× faster decode** and **+44.6% higher tokens/Joule** than Official SynapseAI `vllm-gaudi` with **zero SynapseAI libraries**.
+
+### Performance & Architecture
+- **Full-Silicon 4-DCORE MME Compiler & SRAM Transient Optimization (`src/mme_gen.c`, `src/gaudi_open.cpp`)**:
+  - Enabled K-chunked 2D dual A+B SB reuse for FP8 `k_bytes > 2048` (`M, N >= 1024`) and `m_fac = 2` 2D dual A+B SB reuse for `k_bytes == 2048`, boosting FP8 `8192×8192×4096 NT` from `766.5` → **`836.6–838.1 TFLOPS` (`96.7–96.9%` of 865 TFLOPS peak)** and FP8 prefill projection `1024×12352×2048` from `688.4` → **`751.8 TFLOPS` (+9.2%)**.
+  - Placed `go_emit_gemm_fp8_mme` transient `x_fp8`, `x_sc`, and `tmp_f32` buffers in the 48 MiB on-chip SRAM when they fit, eliminating 2× HBM round-trips.
+  - Added `benchmarks/bench_silicon_peak.cpp` verifying **418.8–419.8 TFLOPS BF16 (`96.9–97.2%`)**, **836.6–838.1 TFLOPS FP8 (`96.7–96.9%`)**, and **2,300.5 GB/s HBM2E (`93.9%`)** with `0` SynapseAI libs.
+- **LPT Shared-Expert Splitting & 4-Qword Fast-Emit Grouped MME (`src/q4_graph.cpp`)**:
+  - Splits large grouped experts (`M >= 256`, e.g. always-on shared expert `M=1024/4096`) across both MME pairs in parallel, sorts descending by `M` (Longest-Processing-Time-First load balance + consecutive equal-`M` CB compression shrinking MME CBs by ~2×), and adds a per-pair descriptor template cache with a 4-qword base-address fast-emit path.
+- **Compiled AOT `.gplan` Hybrid `Qwen4-35B-A3B-FP8` Engine in `vllm-gaudi-open` (`libgaudi_open_hybrid.so` + 38 Pure-ALU `lookup=0` TPC Kernels)**:
+  - Integrated zero-PyTorch, zero-SynapseAI `CompiledHybridLLM` (`vllm_gaudi_open.CompiledHybridLLM`) with prefill PartA `.gplan` caching, hoisted `AV_all` batched MME + hoisted `k_gdn_wy_upd_norm` (`mode=1`), SRAM-resident log-decay `(dec, bt)` tables, hardware-packed `SW_PACK | SW_PCK_32_TO_16` BF16 stores + hoisted `fast_exp` + unrolled block-8 Schur in `k_gdn_wy_prep` (**`65.3 ms` → `25.5 ms`**, `2.56×` faster, also fixing a legacy `q=2/3` shuffle swap), and exact 24-TPC balanced FP32-shift-register `k_gdn_conv_gate` (`0 / 12,670,976` bit diffs).
+  - Cut `Prefill-1024` from `242.9 ms` → **`168.1–171.5 ms` (`6,029 tok/s` sustained)** and `Prefill-4096` from `904.9 ms` → **`635.4–638.0 ms` (`6,420 tok/s`)** while validating `needle-1024` (`PASS`), `needle-4096` (`PASS`), and `5/5` bit-exact `k=0 == k=3` MTP parity.
+- **Fresh Back-to-Back Head-to-Head & Dual-Rail Power Benchmark (`benchmarks/bench_vllm_vs_synapse.py`)**:
+  - Same HL-225 card, same `Qwen4-35B-A3B-FP8` model, same prompts, synchronized 20 Hz dual-rail (`54V + 12V`) `hwmon` board power:
+    - **Startup**: `29.93 s` vs `87.98 s` (`2.94×` faster plain; `29.66 s` vs `66.87 s` MTP `k=3`) + `20–29 ms` AOT compile vs >9 min JIT.
+    - **Decode Plain**: `B=1` **`161.4` vs `94.5 tok/s` (`1.71×`)**, `B=4` **`444.4` vs `282.1 tok/s` (`1.58×`)**, `B=8` **`627.0` vs `429.4 tok/s` (`1.46×`)**, `B=32` **`1,153.9` vs `864.1 tok/s` (`1.34×`)**.
+    - **Decode MTP `k=3` (lossless)**: `B=1` **`209.3` vs `177.4 tok/s` steady (`1.18×`; `193.8` vs `152.7` E2E, `1.27×`)**, `B=4` **`385.7` vs `312.8 tok/s` E2E (`1.23×`)**, `B=8` **`477.7 tok/s` steady**.
+    - **Energy Efficiency (5/5 workloads won)**: `Prefill-1024` **`192.4 W` vs `283.7 W`** (`0.0319` vs `0.0454 J/tok`, **`+42.3%` tok/J**), Decode `B=1` (`+44.6%` tok/J), Decode `B=8` (`+37.9%` tok/J), MTP `B=1` (`+14.0%` tok/J), MTP `B=4` (`+7.1%` tok/J).
+
 ## [0.6.0] - 2026-12-12
 
 Major feature release implementing all 4 Gaudi2 `v0.6.0` roadmap deliverables (Gaudi3 HL-325 deferred to `v0.7.0`) across `libgaudi_open.so` (ABI `0x000600`), **50 embedded pure-ALU open TPC kernels (`897.5 KiB`, `lookup=0`, `indirect_st_l=0`)**, `torch-gaudi-open`, and `vllm-gaudi-open` — 100% free of SynapseAI and closed Intel user-mode libraries.

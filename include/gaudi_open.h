@@ -20,7 +20,7 @@ extern "C" {
 
 #define GO_VERSION_MAJOR 0u
 #define GO_VERSION_MINOR 6u
-#define GO_VERSION_PATCH 0u
+#define GO_VERSION_PATCH 1u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
 typedef struct go_device go_device_t;

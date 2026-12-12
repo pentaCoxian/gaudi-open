@@ -410,7 +410,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.6.0";
+	return "0.6.1";
 }
 
 GO_API const char *go_last_error(void)
@@ -2403,9 +2403,24 @@ GO_API go_sig_t go_emit_gemm_fp8_mme(
 	const size_t x_sc_bytes  = (size_t)cfg->M * 4u;
 	const size_t tmp_bytes   = (size_t)cfg->M * (size_t)cfg->N * 4u;
 
+	/* Place transient FP8 activations & FP32 MME accumulator in 48 MiB on-chip SRAM when they fit!
+	 * Eliminates 2x HBM round-trips between MME and post-scale TPC kernel. */
+	const size_t need_sram = ((cfg->dt_x != GO_DT_FP8_143) ? (x_fp8_bytes + x_sc_bytes + 512u) : 0u)
+			       + tmp_bytes + 512u;
+	const size_t sram_cap  = (size_t)(dev->sram_end - dev->sram_base);
+	const bool use_sram    = (need_sram + 4096u <= sram_cap);
+	if (use_sram) go_sram_reset(dev);
+	auto alloc_tmp = [&](size_t bytes) -> uint64_t {
+		if (use_sram) {
+			uint64_t va = go_sram_alloc(dev, bytes, 256);
+			if (va) return va;
+		}
+		return go_scratch_alloc(dev, bytes, 256);
+	};
+
 	if (cfg->dt_x != GO_DT_FP8_143) {
-		x_fp8_va = go_scratch_alloc(dev, x_fp8_bytes, 256);
-		if (!x_sc_va) x_sc_va = go_scratch_alloc(dev, x_sc_bytes, 256);
+		x_fp8_va = alloc_tmp(x_fp8_bytes);
+		if (!x_sc_va) x_sc_va = alloc_tmp(x_sc_bytes);
 		if (!x_fp8_va || !x_sc_va) {
 			set_last_error("go_emit_gemm_fp8_mme scratch alloc failed");
 			return zero_sig;
@@ -2431,7 +2446,7 @@ GO_API go_sig_t go_emit_gemm_fp8_mme(
 		return zero_sig;
 	}
 
-	uint64_t tmp_f32_va = go_scratch_alloc(dev, tmp_bytes, 256);
+	uint64_t tmp_f32_va = alloc_tmp(tmp_bytes);
 	if (!tmp_f32_va) {
 		set_last_error("go_emit_gemm_fp8_mme MME output scratch alloc failed");
 		return zero_sig;

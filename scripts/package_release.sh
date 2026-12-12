@@ -3,7 +3,7 @@
 # Package prebuilt gaudi-open release artifacts (zero SynapseAI):
 #   1. gaudi-open-kernels-<VER>-gaudi2.tar.gz       (50 prebuilt pure-ALU .bin kernels + SHA256SUMS)
 #   2. gaudi-open-<VER>-linux-x86_64.tar.gz         (libgaudi_open.so, header, CMake/pkg-config, kernels)
-#   3. vllm_gaudi_open-<VER>-*.whl                  (with prebuilt libgaudi_open_vllm.so)
+#   3. vllm_gaudi_open-<VER>-*.whl                  (with prebuilt libgaudi_open_vllm.so, libgaudi_open_hybrid.so & 38 hybrid_kernels/*.bin)
 #   4. torch_gaudi_open-<VER>-*.whl                 (with prebuilt _C.*.so)
 #   5. SHA256SUMS.txt
 set -euo pipefail

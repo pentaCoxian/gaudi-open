@@ -8,9 +8,10 @@
 
 ---
 
-## Highlights (v0.6.0)
+## Highlights (v0.6.1)
 
-- **Core Driver & Runtime (`libgaudi_open.so`, ABI `0x000600`, MIT)**:
+- **Full-Silicon Core Driver & Runtime (`libgaudi_open.so`, ABI `0x000601`, MIT)**:
+  - **96.9% BF16 MME peak (`418.8 TFLOPS`), 96.7% FP8_143 MME peak (`836.6 TFLOPS`), and 93.9% HBM2E peak (`2,300.5 GB/s`)** via K-chunked 2D dual A+B SB reuse, SRAM-resident FP8 transients, and LPT shared-expert-splitting grouped MME (`benchmarks/bench_silicon_peak.cpp`).
   - Clean-room 4-DCORE MME descriptor generator (`BF16`, `FP16`, `FP32`, `FP8_143`, `FP8_152`, `split_k`, batched & grouped GEMM).
   - **Native Hardware FP8_143 (`go_emit_gemm_fp8_mme`) & NVFP4 (`E2M1` + per-16 `E4M3` micro-scales, `go_emit_gemm_nvfp4_mme`) MME GEMM**: dynamic per-row activation quantization + 2× MAC FP8 MME (`cos=0.999696`, `65.4 us`) and 4× smaller SRAM-tiled NVFP4 MME (`cos=1.000000`, `84.7 us`).
   - **Vision-Encoder (ViT / PatchEmbed / 3D MRoPE) Primitives (`go_emit_mrope_3d`, `go_emit_vit_block`)**: supports both `Qwen4-VL` interleaved `[11, 11, 10]` and `Qwen2.5-VL` contiguous 3D MRoPE plus full Vision Transformer blocks (LayerNorm, QKV+Bias, 2D RoPE, Bidirectional MME-FA2, Proj+Res, `GELU_tanh` MLP, SpatialMerge2×2).
@@ -26,12 +27,12 @@
   - **`3,214 / 3,214`** unfiltered `test-backend-ops -b Gaudi0` passing on Gaudi2 silicon; vectorized 4D `Q8_0` KV dequant + MME-FA2 (`198.82 t/s` `pp512`, `194.17 t/s` `pp2048` on `Q4_K_M`, `11.6×` speedup).
 - **Out-of-Tree `vLLM` V1 Platform Plugin (`integrations/vllm-gaudi-open/`, Apache-2.0)**:
   - Works with standard unmodified `vllm.LLM` and `vllm serve` (`TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS=gaudi_open`).
-  - **Full End-to-End Hybrid `Qwen4-35B-A3B-FP8` & Multimodal VLM Runner (`HybridMoEEngine` + `Qwen4VisionEncoder`)**: runs all 40 layers (30× Gated-DeltaNet + 10× FullAttn + 10,240 native `128×128` block-FP8 experts + 4-stream hyper-connections + Layer-1 PLE + native `mtp.*` + 27-layer ViT) directly on a single 96 GB HL-225 card (`8.96 tok/s`, `0` SynapseAI libs!).
+  - **Compiled AOT `.gplan` Hybrid `Qwen4-35B-A3B-FP8` Engine (`CompiledHybridLLM`, `libgaudi_open_hybrid.so` + 38 pure-ALU `lookup=0` TPC kernels)**: runs all 40 layers (30× Chunked WY-GDN + 10× FullAttn + 10,240 native FP8 experts + Layer-1 PLE + Single-CS Fused Lossless MTP `k=3`) at up to **`161.4 tok/s` (`B=1` plain, `1.71×` vs SynapseAI)**, **`209.3 tok/s` (`B=1` MTP `k=3`)**, **`1,153.9 tok/s` (`B=32` plain, `1.34×` vs SynapseAI)**, and **`6,029 tok/s` sustained `Prefill-1024` at `192.4 W` (`+42.3%` tok/J vs SynapseAI)** with **`0` SynapseAI libs**! Also retains `HybridMoEEngine` + `Qwen4VisionEncoder` for 27-layer VLM multimodal support.
   - **FP8_143 KV Cache (`GAUDI_OPEN_KV_CACHE_DTYPE=fp8`, 2× smaller KV HBM)** + **Chunked Prefill (`GAUDI_OPEN_CHUNK_SIZE`)** + Block-FP8 & W4A8 MoE + Multi-Card `TP=2/4/8` & `EP=2/4/8` + Checkpoint-Native MTP + MME-FA2 + PagedAttention + APC.
 - **PyTorch `PrivateUse1` Backend (`integrations/torch-gaudi-open/`, MIT)**:
   - Native `device="gaudi_open"` (`torch.gaudi_open`), **Native PyTorch `FSDP2` (`fully_shard`) / `DTensor` / `DeviceMesh` + LoRA** (`torch.gaudi_open.{init_device_mesh, apply_fsdp2, inject_lora}` + `benchmarks/bench_fsdp2_roce.py`), **Open-Source Triton-to-TPC / MLIR Kernel Frontend (`@triton_tpc.jit` → MLIR `tpc` dialect → `lookup=0` Gaudi2 ELF → `.gplan`)**, **`ProcessGroupGaudiOpen`**, **SRAM-Tiled MME FA2 Backward**, **`FusedAdamW`**, **Single-`.gplan` Compiled Training**, and **`torch.compile(backend="gaudi_open", dynamic=True)`**.
 - **Prebuilt GitHub Release Artifacts (`scripts/package_release.sh`)**:
-  - Prebuilt `.bin` kernel tarball (`-DGAUDI_OPEN_PREBUILT_KERNELS_DIR=...`, zero `tpc-clang` required), staged `libgaudi_open.so.0.6.0` tarball, prebuilt Python wheels (`vllm_gaudi_open`, `torch_gaudi_open`), and `SHA256SUMS.txt`.
+  - Prebuilt `.bin` kernel tarball (`-DGAUDI_OPEN_PREBUILT_KERNELS_DIR=...`, zero `tpc-clang` required), staged `libgaudi_open.so.0.6.1` tarball, prebuilt Python wheels (`vllm_gaudi_open` with `libgaudi_open_hybrid.so` + 38 hybrid kernels, `torch_gaudi_open`), and `SHA256SUMS.txt`.
 
 ---
 
@@ -56,7 +57,41 @@
   - **3D Multimodal RoPE (`go_emit_mrope_3d`)**: `Qwen4-VL` interleaved `[11, 11, 10]` **`max_err=2.68e-06` (`cos=1.000000`)** | `Qwen2.5-VL` contiguous **`max_err=2.31e-06` (`cos=1.000000`)**.
   - **Vision-Encoder ViT Block (`C=1152, H=16, D=72, M=4304`) + SpatialMerge2×2**: **`cos=0.999989`**, `merge_diffs=0` (`418.6 us`).
   - **Hybrid Qwen4 Helpers (`go_hybrid_ops`)**: `hc_mix=0.999999`, `hc_inject=0.999999`, `gdn_l2=1.000000`, `gdn_norm_silu=0.999999` (`44.1 us`).
-  - **Version / ABI (`0.6.0` / `0x000600`) + 50 Embedded Kernels + Zero-SynapseAI**: `0` closed Intel libraries loaded.
+  - **Version / ABI (`0.6.1` / `0x000601`) + 50 Embedded Kernels + Zero-SynapseAI**: `0` closed Intel libraries loaded.
+
+### Silicon Roofline Peak (`benchmarks/bench_silicon_peak.cpp`, Gaudi2 HL-225, `0` SynapseAI libs)
+
+| Kernel / Workload | Time (`us`) | Compute | HBM2E BW | % Silicon Peak |
+|---|---:|---:|---:|---:|
+| BF16 4-DCORE MME (`4096×4096×4096 NT`) | `328.2` | **`418.8 TFLOPS`** | `306.7 GB/s` | **`96.9%`** of 432 TF |
+| FP8_143 4-DCORE MME (`8192×8192×4096 NT`) | `657.1` | **`836.6 TFLOPS`** | `306.4 GB/s` | **`96.7%`** of 865 TF |
+| FP8_143 4-DCORE MME (`4096×4096×4096 NN`) | `167.5` | **`820.8 TFLOPS`** | `400.8 GB/s` | **`94.9%`** of 865 TF |
+| FP8 Prefill Proj (`1024×12352×2048`) | `68.9` | **`751.8 TFLOPS`** | `764.6 GB/s` | **`86.9%`** of 865 TF |
+| HBM2E Decode BF16 (`1×248320×2048`) | `442.4` | `2.3 TFLOPS` | **`2,300.5 GB/s`** | **`93.9%`** of 2.45 TB/s |
+| HBM2E Decode FP8 (`1×248320×2048`) | `222.8` | `4.6 TFLOPS` | **`2,285.1 GB/s`** | **`93.3%`** of 2.45 TB/s |
+
+### Head-to-Head vs Official SynapseAI `vllm-gaudi` (`Qwen4-35B-A3B-FP8`, `benchmarks/bench_vllm_vs_synapse.py`)
+Fresh back-to-back runs on the exact same HL-225 card, same model, same prompts, and synchronized 20 Hz dual-rail (`54V + 12V`) `hwmon` board power (idle `95.0 W`):
+
+| Workload (`Qwen4-35B-A3B-FP8`) | `gaudi-open v0.6.1` (0 SynapseAI) | Official SynapseAI `vllm-gaudi` | Speedup / Efficiency |
+|---|---:|---:|---:|
+| Engine Startup (Plain / MTP `k=3`) | **`29.93 s`** / **`29.66 s`** | `87.98 s` / `66.87 s` | **`2.94×`** / **`2.25×` faster** |
+| Graph Compile (`B=1..32` / MTP `B=1..8`) | **`29.4 ms`** / **`20.1 ms`** (AOT) | `> 9 min` (JIT buckets) | **`> 18,000×` faster** |
+| Prefill-1024 (Single / Sustained) | `171.5 ms` (`5,971` / `6,029 tok/s`) | `162.1 ms` (`6,318` / `6,247 tok/s`) | `96.5%` sustained throughput |
+| Prefill-1024 Board Power & Energy | **`192.4 W`**, **`0.0319 J/tok`** (`31.33 tok/J`) | `283.7 W`, `0.0454 J/tok` (`22.02 tok/J`) | **`-91.3 W` (`+42.3%` tok/J)** |
+| Prefill-4096 | `638.0 ms` (`6,420 tok/s`) | `590.1 ms` (`6,942 tok/s`) | `92.5%` of closed compiler |
+| Decode Plain `B=1` (Steady / E2E) | **`161.4`** / **`152.4 tok/s`** (`6.20 ms/step`) | `94.5` / `91.6 tok/s` (`10.58 ms/step`) | **`1.71×` faster steady** |
+| Decode Plain `B=1` Power & Energy | **`184.5 W`**, **`1.212 J/tok`** (`0.83 tok/J`) | `161.1 W`, `1.753 J/tok` (`0.57 tok/J`) | **`-30.9%` J/tok (`+44.6%` tok/J)** |
+| Decode Plain `B=4` (Steady / E2E) | **`444.4`** / **`420.2 tok/s`** (`9.00 ms/step`) | `282.1` / `262.0 tok/s` (`14.18 ms/step`) | **`1.58×` faster steady** |
+| Decode Plain `B=8` (Steady / E2E) | **`627.0`** / **`586.9 tok/s`** (`12.76 ms/step`) | `429.4` / `403.2 tok/s` (`18.63 ms/step`) | **`1.46×` faster steady** |
+| Decode Plain `B=8` Power & Energy | **`224.8 W`**, **`0.383 J/tok`** (`2.61 tok/J`) | `212.9 W`, `0.528 J/tok` (`1.89 tok/J`) | **`-27.5%` J/tok (`+37.9%` tok/J)** |
+| Decode Plain `B=16` (Steady / E2E) | **`797.5`** / **`734.0 tok/s`** (`20.06 ms/step`) | — | — |
+| Decode Plain `B=32` (Steady / E2E) | **`1,153.9`** / **`1,037.1 tok/s`** (`27.73 ms/step`) | `864.1` / `814.4 tok/s` (`37.03 ms/step`) | **`1.34×` faster steady** |
+| Decode MTP `k=3` `B=1` (Steady / E2E) | **`209.3`** / **`193.8 tok/s`** (`10.11 ms/step`) | `177.4` / `152.7 tok/s` | **`1.18×` steady / `1.27×` E2E** |
+| Decode MTP `k=3` `B=1` Power & Energy | **`216.4 W`**, **`1.117 J/tok`** (`0.90 tok/J`) | `194.7 W`, `1.273 J/tok` (`0.79 tok/J`) | **`-12.3%` J/tok (`+14.0%` tok/J)** |
+| Decode MTP `k=3` `B=4` (E2E / Power) | **`385.7 tok/s`**, **`0.630 J/tok`** (`1.59 tok/J`) | `312.8 tok/s`, `0.675 J/tok` (`1.48 tok/J`) | **`1.23×` E2E (`+7.1%` tok/J)** |
+| Decode MTP `k=3` `B=8` (Steady / E2E) | **`477.7`** / **`452.4 tok/s`** (`36.67 ms/step`) | — | — |
+| Validation (`math`, `code`, `needle-1024/4096`, `k=0==k=3`) | **100% PASS** (`5/5` bit-exact `k=0 == k=3`) | PASS | **Lossless & 0 SynapseAI libs** |
 
 ### `vLLM` V1 (`vllm-gaudi-open`: MME FA2 + PagedAttention + APC + TP + Fused MoE `.gplan` + MTP)
 64 output tokens per request (`ignore_eos=True`), zero SynapseAI verified via `/proc/*/maps`:
