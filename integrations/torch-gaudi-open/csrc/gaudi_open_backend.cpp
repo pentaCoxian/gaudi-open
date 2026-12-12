@@ -58,6 +58,8 @@ struct Runtime {
 	uint64_t k_softmax_f32   = 0;
 	uint64_t k_get_rows      = 0;
 	uint64_t k_flash_attn    = 0;
+	uint64_t k_adamw_step    = 0;
+	uint64_t k_cpy_4d        = 0;
 
 	void ensure_init() {
 		std::lock_guard<std::recursive_mutex> lk(mu);
@@ -77,8 +79,11 @@ struct Runtime {
 		k_softmax_f32   = go_load_kernel(dev, "go_softmax_f32");
 		k_get_rows      = go_load_kernel(dev, "go_get_rows");
 		k_flash_attn    = go_load_kernel(dev, "go_flash_attn_f32");
+		k_adamw_step    = go_load_kernel(dev, "go_adamw_step_f32");
+		k_cpy_4d        = go_load_kernel(dev, "go_cpy_4d");
 		TORCH_CHECK(k_cast_f32_bf16 && k_cast_bf16_f32 && k_binop_f32 &&
-			    k_unary_f32 && k_rms_norm_f32 && k_softmax_f32 && k_get_rows && k_flash_attn,
+			    k_unary_f32 && k_rms_norm_f32 && k_softmax_f32 && k_get_rows &&
+			    k_flash_attn && k_adamw_step && k_cpy_4d,
 			    "gaudi_open: failed to load embedded TPC kernels: ", go_last_error());
 	}
 
@@ -436,6 +441,21 @@ static at::Tensor mm_impl(const at::Tensor &a_in, const at::Tensor &b_in) {
 	return out;
 }
 
+static void check_3d_layout(const at::Tensor &t, bool *trans, at::Tensor *owned) {
+	if (t.is_contiguous()) {
+		*trans = false;
+		*owned = t;
+	} else if (t.stride(1) == 1 && t.stride(2) == t.size(1) &&
+		   (t.size(0) <= 1 || t.stride(0) == t.size(1) * t.size(2))) {
+		/* Per-batch transposed [B, M, K] stored as contiguous [B, K, M] -> zero-copy MME transpose! */
+		*trans = true;
+		*owned = t;
+	} else {
+		*trans = false;
+		*owned = t.contiguous();
+	}
+}
+
 static at::Tensor bmm_impl(const at::Tensor &a_in, const at::Tensor &b_in) {
 	TORCH_CHECK(a_in.dim() == 3 && b_in.dim() == 3, "bmm expects 3D tensors");
 	enum go_dtype dt;
@@ -444,8 +464,10 @@ static at::Tensor bmm_impl(const at::Tensor &a_in, const at::Tensor &b_in) {
 	}
 	auto &r = rt();
 	r.ensure_init();
-	at::Tensor a = a_in.contiguous();
-	at::Tensor b = b_in.contiguous();
+	bool ta = false, tb = false;
+	at::Tensor a, b;
+	check_3d_layout(a_in, &ta, &a);
+	check_3d_layout(b_in, &tb, &b);
 	int64_t B = a.size(0), M = a.size(1), K = a.size(2), N = b.size(2);
 	at::Tensor out = empty_memory_format({ B, M, N }, a.scalar_type(), std::nullopt, a.device(), std::nullopt, std::nullopt);
 	if (B == 0 || M == 0 || N == 0 || K == 0) {
@@ -459,7 +481,7 @@ static at::Tensor bmm_impl(const at::Tensor &a_in, const at::Tensor &b_in) {
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.M = (uint32_t)M; cfg.N = (uint32_t)N; cfg.K = (uint32_t)K; cfg.batch = (uint32_t)B;
 	cfg.dt_in = dt; cfg.dt_out = dt;
-	cfg.trans_a = false; cfg.trans_b = false;
+	cfg.trans_a = ta; cfg.trans_b = tb;
 	cfg.base_a = tensor_va(a); cfg.base_b = tensor_va(b); cfg.base_c = tensor_va(out);
 	cfg.split_k = 1;
 	go_sig_t s = go_emit_mme(r.graph, &cfg, nullptr, 0);
@@ -484,21 +506,41 @@ static at::Tensor addmm_impl(const at::Tensor &self, const at::Tensor &mat1, con
  * 4. Native 24-TPC Pure-ALU Kernels (Binop, Unary, Softmax, Embedding, RMSNorm)
  * ============================================================================ */
 
+static at::Tensor run_scale_tpc(const at::Tensor &self, float scale, float bias);
+
 static at::Tensor run_binop_tpc(const at::Tensor &a_in, const at::Tensor &b_in, uint32_t code) {
-	if (a_in.scalar_type() != at::kFloat && a_in.scalar_type() != at::kBFloat16) {
-		at::Tensor ac = a_in.cpu(), bc = b_in.cpu();
+	c10::Device dev = (a_in.device().type() == kDevType) ? a_in.device() : b_in.device();
+	/* Fast path for 0-D scalar tensors (including PyTorch CPU wrapped scalars in `tensor * 0.125`) */
+	if (b_in.dim() == 0 && a_in.device().type() == kDevType &&
+	    (a_in.scalar_type() == at::kFloat || a_in.scalar_type() == at::kBFloat16)) {
+		float v = b_in.item<float>();
+		if (code == 0) return run_scale_tpc(a_in, 1.0f, v);
+		if (code == 1) return run_scale_tpc(a_in, 1.0f, -v);
+		if (code == 2) return run_scale_tpc(a_in, v, 0.0f);
+		return run_scale_tpc(a_in, 1.0f / v, 0.0f);
+	}
+	if (a_in.dim() == 0 && b_in.device().type() == kDevType &&
+	    (b_in.scalar_type() == at::kFloat || b_in.scalar_type() == at::kBFloat16)) {
+		float v = a_in.item<float>();
+		if (code == 0) return run_scale_tpc(b_in, 1.0f, v);
+		if (code == 2) return run_scale_tpc(b_in, v, 0.0f);
+	}
+	at::Tensor a_dev = (a_in.device().type() == kDevType) ? a_in : a_in.to(dev);
+	at::Tensor b_dev = (b_in.device().type() == kDevType) ? b_in : b_in.to(dev);
+	if (a_dev.scalar_type() != at::kFloat && a_dev.scalar_type() != at::kBFloat16) {
+		at::Tensor ac = a_dev.cpu(), bc = b_dev.cpu();
 		at::Tensor r = (code == 0) ? at::add(ac, bc) :
 			       (code == 1) ? at::sub(ac, bc) :
 			       (code == 2) ? at::mul(ac, bc) : at::div(ac, bc);
-		return r.to(a_in.device());
+		return r.to(dev);
 	}
-	auto out_shape = at::infer_size(a_in.sizes(), b_in.sizes());
-	at::Tensor a = (a_in.scalar_type() == at::kFloat) ? a_in.expand(out_shape).contiguous()
-							  : a_in.to(at::kFloat).expand(out_shape).contiguous();
-	at::Tensor b = (b_in.scalar_type() == at::kFloat) ? b_in.expand(out_shape).contiguous()
-							  : b_in.to(at::kFloat).expand(out_shape).contiguous();
+	auto out_shape = at::infer_size(a_dev.sizes(), b_dev.sizes());
+	at::Tensor a = (a_dev.scalar_type() == at::kFloat) ? a_dev.expand(out_shape).contiguous()
+							   : a_dev.to(at::kFloat).expand(out_shape).contiguous();
+	at::Tensor b = (b_dev.scalar_type() == at::kFloat) ? b_dev.expand(out_shape).contiguous()
+							   : b_dev.to(at::kFloat).expand(out_shape).contiguous();
 	int64_t n = a.numel();
-	at::Tensor out_f32 = empty_memory_format(out_shape, at::kFloat, std::nullopt, a_in.device(), std::nullopt, std::nullopt);
+	at::Tensor out_f32 = empty_memory_format(out_shape, at::kFloat, std::nullopt, dev, std::nullopt, std::nullopt);
 	if (n > 0) {
 		uint32_t d0 = (out_shape.size() >= 1 && out_shape.back() > 0) ? (uint32_t)out_shape.back() : (uint32_t)n;
 		uint32_t d1 = (uint32_t)(n / d0);
@@ -986,6 +1028,86 @@ struct PlanBuilder {
 		n_mme++;
 	}
 
+	void emit_bmm(uint64_t a_va, uint64_t b_va, uint64_t c_va,
+		      uint32_t B, uint32_t M, uint32_t N, uint32_t K, int dt_code, bool ta, bool tb) {
+		struct go_gemm_cfg cfg;
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.M = M; cfg.N = N; cfg.K = K; cfg.batch = B;
+		cfg.dt_in = code_to_dt(dt_code); cfg.dt_out = code_to_dt(dt_code);
+		cfg.trans_a = ta; cfg.trans_b = tb;
+		cfg.base_a = a_va; cfg.base_b = b_va; cfg.base_c = c_va;
+		cfg.split_k = 1;
+		sig = go_emit_mme(g, &cfg, sig.target ? &sig : nullptr, sig.target ? 1 : 0);
+		TORCH_CHECK(sig.target != 0, "PlanBuilder emit_bmm failed");
+		n_mme++;
+	}
+
+	void emit_sdpa(uint64_t q_f32_va, uint64_t k_bf16_va, uint64_t v_bf16_va, uint64_t o_f32_va,
+		       uint32_t B, uint32_t n_q, uint32_t n_kv, uint32_t S_q, uint32_t S_kv, uint32_t D,
+		       float scale, bool causal, int mask_mode, uint64_t mask_va, uint32_t mask_stride1) {
+		auto &r = rt();
+		const uint64_t q_b_bytes  = (uint64_t)n_q * (uint64_t)S_q * (uint64_t)D * 4ull;
+		const uint64_t kv_b_bytes = (uint64_t)n_kv * (uint64_t)S_kv * (uint64_t)D * 2ull;
+		for (uint32_t b = 0; b < B; ++b) {
+			struct go_fa2_prefill_cfg fc;
+			memset(&fc, 0, sizeof(fc));
+			fc.q_len        = S_q;
+			fc.kv_len       = S_kv;
+			fc.start_pos    = 0;
+			fc.n_q_heads    = n_q;
+			fc.n_kv_heads   = n_kv;
+			fc.head_dim     = D;
+			fc.scale        = scale;
+			fc.causal       = causal;
+			fc.is_paged     = false;
+			fc.q_va         = q_f32_va + (uint64_t)b * q_b_bytes;
+			fc.k_va         = k_bf16_va + (uint64_t)b * kv_b_bytes;
+			fc.v_va         = v_bf16_va + (uint64_t)b * kv_b_bytes;
+			fc.o_va         = o_f32_va + (uint64_t)b * q_b_bytes;
+			fc.q_head_major = 1;
+			fc.o_head_major = 1;
+			if (mask_mode != 0 && mask_va != 0) {
+				fc.mask_mode    = mask_mode;
+				fc.mask_va      = mask_va;
+				fc.mask_stride1 = mask_stride1;
+			}
+			sig = go_emit_flash_attn_prefill_mme(
+				r.dev, g, &fc, sig.target ? &sig : nullptr, sig.target ? 1 : 0, nullptr);
+			TORCH_CHECK(sig.target != 0, "PlanBuilder emit_sdpa failed: ", go_last_error());
+			n_mme += 2;
+			n_tpc += 4;
+		}
+	}
+
+	/* Emit strided 4D transpose/permute copy inside .gplan (e.g. [B, S, H, D] <-> [B, H, S, D])! */
+	void emit_permute_4d(uint64_t src_va, uint64_t dst_va, int dt_code,
+			     uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3,
+			     uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
+		auto &r = rt();
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		bool c0 = (s0 == 1);
+		if (c0) {
+			op.tensors[0] = mk_td(src_va, code_to_dt(dt_code), d0, d1, d2, d3);
+			op.tensors[0].strides[0] = s0; op.tensors[0].strides[1] = s1;
+			op.tensors[0].strides[2] = s2; op.tensors[0].strides[3] = s3;
+		} else {
+			op.tensors[0] = mk_td(src_va, code_to_dt(dt_code), 65536u, 65536u, 1u, 1u);
+			op.tensors[0].strides[0] = 1; op.tensors[0].strides[1] = 65536;
+		}
+		op.tensors[1] = mk_td(dst_va, code_to_dt(dt_code), d0, d1, d2, d3);
+		op.n_tensors = 2;
+		op.srf[0] = d0; op.srf[1] = d1; op.srf[2] = d2; op.srf[3] = d3;
+		op.srf[4] = (uint32_t)dt_code; op.srf[5] = (uint32_t)dt_code;
+		op.srf[6] = c0 ? 1u : 0u;
+		op.srf[7] = (uint32_t)s0; op.srf[8] = (uint32_t)s1;
+		op.srf[9] = (uint32_t)s2; op.srf[10] = (uint32_t)s3;
+		op.grid[0] = d1 * d2 * d3; op.grid[1] = 1;
+		sig = go_emit_tpc(g, r.k_cpy_4d, &op, sig.target ? &sig : nullptr, sig.target ? 1 : 0);
+		TORCH_CHECK(sig.target != 0, "PlanBuilder emit_permute_4d failed");
+		n_tpc++;
+	}
+
 	void emit_binop(uint64_t a_va, uint64_t b_va, uint64_t c_va,
 			uint32_t d0, uint32_t d1, uint32_t b0, uint32_t b1, uint32_t code) {
 		auto &r = rt();
@@ -1129,6 +1251,7 @@ PYBIND11_MODULE(_C, m) {
 			d["link_speed_gbps"] = ri.link_speed_gbps;
 			d["ports_mask"] = ri.ports_mask;
 			d["verbs_available"] = (ri.verbs_available != 0);
+			d["dmabuf_mr_supported"] = (ri.dmabuf_mr_supported != 0);
 		}
 		return d;
 	});
@@ -1151,6 +1274,44 @@ PYBIND11_MODULE(_C, m) {
 	});
 	m.def("shutdown", []() { gaudi_open_torch::rt().shutdown(); });
 
+	m.def("fused_adamw_step", [](at::Tensor param, at::Tensor grad, at::Tensor exp_avg, at::Tensor exp_avg_sq,
+				     double beta1, double beta2, double step_size,
+				     double inv_sqrt_bc2, double wd_factor, double eps) {
+		TORCH_CHECK(param.device().type() == gaudi_open_torch::kDevType &&
+			    param.scalar_type() == at::kFloat && param.is_contiguous() &&
+			    grad.scalar_type() == at::kFloat && grad.is_contiguous() &&
+			    exp_avg.scalar_type() == at::kFloat && exp_avg.is_contiguous() &&
+			    exp_avg_sq.scalar_type() == at::kFloat && exp_avg_sq.is_contiguous(),
+			    "fused_adamw_step requires contiguous FP32 gaudi_open tensors");
+		int64_t n = param.numel();
+		if (n == 0) return;
+		uint32_t ne0 = (param.dim() >= 1 && param.size(-1) > 0) ? (uint32_t)param.size(-1) : (uint32_t)n;
+		uint32_t rows = (uint32_t)(n / ne0);
+		auto &r = gaudi_open_torch::rt();
+		r.ensure_init();
+		std::lock_guard<std::recursive_mutex> lk(r.mu);
+		go_graph_reset(r.graph);
+		struct go_tpc_op op;
+		memset(&op, 0, sizeof(op));
+		op.tensors[0] = gaudi_open_torch::mk_td(gaudi_open_torch::tensor_va(param),      GO_DT_FP32, ne0, rows);
+		op.tensors[1] = gaudi_open_torch::mk_td(gaudi_open_torch::tensor_va(grad),       GO_DT_FP32, ne0, rows);
+		op.tensors[2] = gaudi_open_torch::mk_td(gaudi_open_torch::tensor_va(exp_avg),    GO_DT_FP32, ne0, rows);
+		op.tensors[3] = gaudi_open_torch::mk_td(gaudi_open_torch::tensor_va(exp_avg_sq), GO_DT_FP32, ne0, rows);
+		op.n_tensors = 4;
+		op.srf[0] = ne0;
+		op.srf[1] = gaudi_open_torch::f32_bits((float)beta1);
+		op.srf[2] = gaudi_open_torch::f32_bits((float)beta2);
+		op.srf[3] = gaudi_open_torch::f32_bits((float)step_size);
+		op.srf[4] = gaudi_open_torch::f32_bits((float)inv_sqrt_bc2);
+		op.srf[5] = gaudi_open_torch::f32_bits((float)wd_factor);
+		op.srf[6] = gaudi_open_torch::f32_bits((float)eps);
+		op.grid[0] = rows; op.grid[1] = 1;
+		go_sig_t s = go_emit_tpc(r.graph, r.k_adamw_step, &op, nullptr, 0);
+		TORCH_CHECK(go_graph_run_once(r.dev, r.graph, &s, 1, 30, nullptr) == 0,
+			    "gaudi_open fused_adamw_step failed: ", go_last_error());
+		r.tpc_calls.fetch_add(1);
+	});
+
 	py::class_<gaudi_open_torch::CompiledPlan, std::shared_ptr<gaudi_open_torch::CompiledPlan>>(m, "CompiledPlan")
 		.def("execute", &gaudi_open_torch::CompiledPlan::execute)
 		.def("destroy", &gaudi_open_torch::CompiledPlan::destroy)
@@ -1160,6 +1321,9 @@ PYBIND11_MODULE(_C, m) {
 	py::class_<gaudi_open_torch::PlanBuilder>(m, "PlanBuilder")
 		.def(py::init<>())
 		.def("emit_mm", &gaudi_open_torch::PlanBuilder::emit_mm)
+		.def("emit_bmm", &gaudi_open_torch::PlanBuilder::emit_bmm)
+		.def("emit_sdpa", &gaudi_open_torch::PlanBuilder::emit_sdpa)
+		.def("emit_permute_4d", &gaudi_open_torch::PlanBuilder::emit_permute_4d)
 		.def("emit_binop", &gaudi_open_torch::PlanBuilder::emit_binop)
 		.def("emit_unary", &gaudi_open_torch::PlanBuilder::emit_unary)
 		.def("emit_cast", &gaudi_open_torch::PlanBuilder::emit_cast)

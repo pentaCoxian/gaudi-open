@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Silicon verification suite for PyTorch PrivateUse1 (torch.gaudi_open) v0.3 backend."""
+"""Silicon verification suite for PyTorch PrivateUse1 (torch.gaudi_open) v0.4 backend."""
 import copy
 import time
 import torch
@@ -193,15 +193,186 @@ def main() -> None:
 
     stats = torch_gaudi_open._C.get_stats()
     assert stats["plan_execs"] >= iters + 1, f"Compiled .gplan not executed: {stats}"
-    clean, bad = torch.gaudi_open.audit_zero_synapse()
-    assert clean, f"Forbidden closed libs loaded: {bad}"
     print(
         f"[PASS] 7. torch.compile(backend='gaudi_open') Single-CS .gplan "
         f"(cos={cos_comp:.6f}, eager={eager_ms:.2f}ms vs compiled={comp_ms:.2f}ms [{eager_ms/comp_ms:.2f}x faster!], "
         f"plans={torch_gaudi_open.get_compile_count()}, plan_execs={stats['plan_execs']})"
     )
-    print(f"[STATS] mme={stats['mme_calls']}, tpc={stats['tpc_calls']}, pdma={stats['pdma_calls']}, sdpa={stats['sdpa_calls']}, plan_execs={stats['plan_execs']} | 0 SynapseAI libs!")
-    print("=== ALL 7/7 torch.gaudi_open v0.3 PRIVATEUSE1 TESTS PASSED! ===")
+
+    # 8. FlashAttention-2 Backward (dQ/dK/dV causal GQA) + FusedAdamW (parity + Attention+LoRA training!)
+    torch.manual_seed(31)
+    B8, nq8, nkv8, S8, D8 = 2, 8, 2, 64, 64
+    q8_c = torch.randn(B8, nq8, S8, D8, dtype=torch.float32, requires_grad=True)
+    k8_c = torch.randn(B8, nkv8, S8, D8, dtype=torch.float32, requires_grad=True)
+    v8_c = torch.randn(B8, nkv8, S8, D8, dtype=torch.float32, requires_grad=True)
+    dO8_c = torch.randn(B8, nq8, S8, D8, dtype=torch.float32)
+
+    out8_ref = F.scaled_dot_product_attention(q8_c, k8_c, v8_c, is_causal=True, enable_gqa=True)
+    out8_ref.backward(dO8_c)
+
+    q8_g = q8_c.detach().to("gaudi_open").requires_grad_(True)
+    k8_g = k8_c.detach().to("gaudi_open").requires_grad_(True)
+    v8_g = v8_c.detach().to("gaudi_open").requires_grad_(True)
+    out8_g = torch.gaudi_open.flash_attention(q8_g, k8_g, v8_g, is_causal=True, enable_gqa=True)
+    out8_g.backward(dO8_c.to("gaudi_open"))
+
+    dq_cos = F.cosine_similarity(q8_c.grad.flatten(), q8_g.grad.cpu().flatten(), dim=0).item()
+    dk_cos = F.cosine_similarity(k8_c.grad.flatten(), k8_g.grad.cpu().flatten(), dim=0).item()
+    dv_cos = F.cosine_similarity(v8_c.grad.flatten(), v8_g.grad.cpu().flatten(), dim=0).item()
+    assert dq_cos > 0.9995 and dk_cos > 0.9995 and dv_cos > 0.9995, (
+        f"FA2 backward grad cos mismatch: dQ={dq_cos}, dK={dk_cos}, dV={dv_cos}"
+    )
+
+    # FusedAdamW exact parity vs PyTorch CPU AdamW over 5 steps
+    torch.manual_seed(37)
+    p_cpu = nn.Parameter(torch.randn(16, 128, dtype=torch.float32))
+    p_go = nn.Parameter(p_cpu.detach().clone().to("gaudi_open"))
+    opt_ref = torch.optim.AdamW([p_cpu], lr=1e-2, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05)
+    opt_go = torch.gaudi_open.FusedAdamW([p_go], lr=1e-2, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05)
+    for _ in range(5):
+        g = torch.randn(16, 128, dtype=torch.float32)
+        p_cpu.grad = g.clone()
+        p_go.grad = g.to("gaudi_open")
+        opt_ref.step()
+        opt_go.step()
+    adamw_err = (p_go.detach().cpu() - p_cpu.detach()).abs().max().item()
+    assert adamw_err < 1e-4, f"FusedAdamW parity err={adamw_err}"
+
+    # Full Attention + LoRA fine-tuning loop on Gaudi2 HBM using flash_attention + FusedAdamW
+    class LoRAAttnTrainBlock(nn.Module):
+        def __init__(self, d=128, n_q=2, n_kv=2, r=8):
+            super().__init__()
+            self.n_q, self.n_kv, self.hd = n_q, n_kv, d // n_q
+            self.wq = nn.Linear(d, d, bias=False)
+            self.wk = nn.Linear(d, d, bias=False)
+            self.wv = nn.Linear(d, d, bias=False)
+            self.wo = nn.Linear(d, d, bias=False)
+            # Freeze base weights, train Q + V LoRA adapters (standard LoRA fine-tuning!)
+            for p in self.parameters():
+                p.requires_grad_(False)
+            self.lora_qa = nn.Parameter(torch.randn(d, r) * 0.05)
+            self.lora_qb = nn.Parameter(torch.zeros(r, d))
+            self.lora_va = nn.Parameter(torch.randn(d, r) * 0.05)
+            self.lora_vb = nn.Parameter(torch.zeros(r, d))
+
+        def forward(self, x):
+            B_, S_, D_ = x.shape
+            q = (self.wq(x) + (x @ self.lora_qa) @ self.lora_qb).view(B_, S_, self.n_q, self.hd).transpose(1, 2)
+            k = self.wk(x).view(B_, S_, self.n_kv, self.hd).transpose(1, 2)
+            v = (self.wv(x) + (x @ self.lora_va) @ self.lora_vb).view(B_, S_, self.n_kv, self.hd).transpose(1, 2)
+            o = torch.gaudi_open.flash_attention(q, k, v, is_causal=True)
+            o = o.transpose(1, 2).contiguous().view(B_, S_, D_)
+            return self.wo(o)
+
+    torch.manual_seed(41)
+    lora_m = LoRAAttnTrainBlock(128, 2, 2, r=16).to("gaudi_open")
+    lora_opt = torch.gaudi_open.FusedAdamW(
+        [lora_m.lora_qa, lora_m.lora_qb, lora_m.lora_va, lora_m.lora_vb],
+        lr=5e-2,
+        weight_decay=0.01,
+    )
+    lx = torch.randn(1, 64, 128, dtype=torch.float32).to("gaudi_open")
+    lt = torch.randn(1, 64, 128, dtype=torch.float32).to("gaudi_open")
+    lora_l0 = float(F.mse_loss(lora_m(lx), lt).item())
+    for _ in range(25):
+        lora_opt.zero_grad()
+        l = F.mse_loss(lora_m(lx), lt)
+        l.backward()
+        lora_opt.step()
+    lora_l1 = float(F.mse_loss(lora_m(lx), lt).item())
+    assert lora_l1 < lora_l0 * 0.75, f"Attention+LoRA FusedAdamW loss did not decrease: {lora_l0} -> {lora_l1}"
+    print(
+        f"[PASS] 8. FA2 Backward (dQ={dq_cos:.6f}, dK={dk_cos:.6f}, dV={dv_cos:.6f}) + "
+        f"FusedAdamW (err={adamw_err:.6f}, LoRA loss {lora_l0:.4f}->{lora_l1:.4f})"
+    )
+
+    # 9. torch.compile(backend="gaudi_open", dynamic=True): Full Attention+SDPA+SwiGLU Layer & Dynamic Shapes!
+    class TransformerLayer(nn.Module):
+        def __init__(self, d=256, n_q=4, n_kv=2, h=512):
+            super().__init__()
+            self.n_q = n_q
+            self.n_kv = n_kv
+            self.hd = d // n_q
+            self.norm1_w = nn.Parameter(torch.ones(d))
+            self.wq = nn.Linear(d, n_q * self.hd, bias=False)
+            self.wk = nn.Linear(d, n_kv * self.hd, bias=False)
+            self.wv = nn.Linear(d, n_kv * self.hd, bias=False)
+            self.wo = nn.Linear(n_q * self.hd, d, bias=False)
+            self.norm2_w = nn.Parameter(torch.ones(d))
+            self.w_gate = nn.Linear(d, h, bias=False)
+            self.w_up = nn.Linear(d, h, bias=False)
+            self.w_down = nn.Linear(h, d, bias=False)
+
+        def forward(self, x):
+            B_, S_, D_ = x.shape
+            h = F.rms_norm(x, (D_,), self.norm1_w, 1e-6)
+            q = self.wq(h).view(B_, S_, self.n_q, self.hd).transpose(1, 2)
+            k = self.wk(h).view(B_, S_, self.n_kv, self.hd).transpose(1, 2)
+            v = self.wv(h).view(B_, S_, self.n_kv, self.hd).transpose(1, 2)
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            a = a.transpose(1, 2).contiguous().view(B_, S_, D_)
+            x = x + self.wo(a)
+            h2 = F.rms_norm(x, (D_,), self.norm2_w, 1e-6)
+            return x + self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+
+    torch.manual_seed(43)
+    tl_cpu = TransformerLayer(256, 4, 2, 512).to(torch.bfloat16)
+    tl_go = copy.deepcopy(tl_cpu).to("gaudi_open")
+    tl_comp = torch.compile(tl_go, backend="gaudi_open", dynamic=True)
+    pstat_before = torch_gaudi_open.get_partition_stats()
+    dyn_cos = []
+    with torch.no_grad():
+        for seq_len in (64, 128, 256):
+            tx_c = torch.randn(1, seq_len, 256, dtype=torch.bfloat16)
+            ref_tl = tl_cpu(tx_c).float()
+            out_tl = tl_comp(tx_c.to("gaudi_open")).cpu().float()
+            c_val = F.cosine_similarity(ref_tl.flatten(), out_tl.flatten(), dim=0).item()
+            assert c_val > 0.999, f"Compiled TransformerLayer S={seq_len} cos={c_val}"
+            dyn_cos.append(c_val)
+    pstat_after = torch_gaudi_open.get_partition_stats()
+    assert pstat_after["full_compiles"] >= pstat_before["full_compiles"] + 3, f"Expected 3 shape-specialized full .gplan compiles: {pstat_after}"
+    assert pstat_after["dynamic_specializations"] >= pstat_before["dynamic_specializations"] + 2, f"Expected dynamic specializations: {pstat_after}"
+    print(
+        f"[PASS] 9. torch.compile(dynamic=True) Full Attn+SDPA+SwiGLU .gplan "
+        f"(S=64/128/256 cos={dyn_cos[0]:.5f}/{dyn_cos[1]:.5f}/{dyn_cos[2]:.5f}, "
+        f"dyn_specs={pstat_after['dynamic_specializations']})"
+    )
+
+    # 10. Automatic FX Subgraph Partitioning around unsupported op (`torch.sin`)!
+    class MixedPartitionNet(nn.Module):
+        def __init__(self, d=128):
+            super().__init__()
+            self.fc1 = nn.Linear(d, d, bias=False)
+            self.fc2 = nn.Linear(d, d, bias=False)
+
+        def forward(self, x):
+            h = F.silu(self.fc1(x))
+            h = torch.sin(h)  # Unsupported in .gplan -> triggers 2-segment FX partitioning!
+            return F.relu(self.fc2(h))
+
+    torch.manual_seed(47)
+    mp_cpu = MixedPartitionNet(128).float()
+    mp_comp = torch.compile(copy.deepcopy(mp_cpu).to("gaudi_open"), backend="gaudi_open")
+    mx_c = torch.randn(32, 128, dtype=torch.float32)
+    pstat10_before = torch_gaudi_open.get_partition_stats()
+    with torch.no_grad():
+        ref_mp = mp_cpu(mx_c)
+        out_mp = mp_comp(mx_c.to("gaudi_open")).cpu()
+    mp_err = (ref_mp - out_mp).abs().max().item()
+    pstat10_after = torch_gaudi_open.get_partition_stats()
+    assert mp_err < 1e-3, f"Partitioned graph err={mp_err}"
+    assert pstat10_after["partitioned_graphs"] >= pstat10_before["partitioned_graphs"] + 1, f"Partitioning did not trigger: {pstat10_after}"
+    assert pstat10_after["compiled_segments"] >= pstat10_before["compiled_segments"] + 2, f"Expected >=2 compiled .gplan segments: {pstat10_after}"
+    print(
+        f"[PASS] 10. Automatic FX Subgraph Partitioning (2 .gplan segments + eager sin, "
+        f"max_err={mp_err:.6f}, stats={pstat10_after})"
+    )
+
+    clean, bad = torch.gaudi_open.audit_zero_synapse()
+    assert clean, f"Forbidden closed libs loaded: {bad}"
+    stats_end = torch_gaudi_open._C.get_stats()
+    print(f"[STATS] mme={stats_end['mme_calls']}, tpc={stats_end['tpc_calls']}, pdma={stats_end['pdma_calls']}, sdpa={stats_end['sdpa_calls']}, plan_execs={stats_end['plan_execs']} | 0 SynapseAI libs!")
+    print("=== ALL 10/10 torch.gaudi_open v0.4 PRIVATEUSE1 TESTS PASSED! ===")
 
 
 if __name__ == "__main__":

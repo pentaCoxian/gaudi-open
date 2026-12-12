@@ -19,7 +19,7 @@ extern "C" {
 #define GO_API __attribute__((visibility("default")))
 
 #define GO_VERSION_MAJOR 0u
-#define GO_VERSION_MINOR 3u
+#define GO_VERSION_MINOR 4u
 #define GO_VERSION_PATCH 0u
 #define GO_ABI_VERSION   ((GO_VERSION_MAJOR << 16) | (GO_VERSION_MINOR << 8) | GO_VERSION_PATCH)
 
@@ -140,6 +140,8 @@ GO_API int go_memcpy_h2d(go_device_t *dev, uint64_t dst_va, const void *src, siz
 GO_API int go_memcpy_d2h(go_device_t *dev, void *dst, uint64_t src_va, size_t bytes);
 GO_API int go_memcpy_d2d(go_device_t *dev, uint64_t dst_va, uint64_t src_va, size_t bytes);
 GO_API int go_memset(go_device_t *dev, uint64_t dst_va, uint8_t val, size_t bytes);
+/* Export a Gaudi2 HBM region [va, va+size) as a mainline Linux kernel DMA-BUF fd (HL_MEM_OP_EXPORT_DMABUF_FD). */
+GO_API int go_export_dmabuf_fd(go_device_t *dev, uint64_t va, size_t size, int *fd_out);
 
 /* Transient per-graph HBM scratch arena (reset before each graph build; zero fragmentation!). */
 GO_API void     go_scratch_reset(go_device_t *dev);
@@ -277,6 +279,7 @@ struct go_roce_info {
 	uint32_t ext_ports_mask;    /* bitmask of scale-out external ports */
 	uint32_t link_speed_gbps;   /* per-port speed if active (e.g. 100) */
 	int      verbs_available;   /* 1 if libibverbs.so.1 opens hbl_N cleanly */
+	int      dmabuf_mr_supported; /* 1 if libibverbs.so.1 exports ibv_reg_dmabuf_mr */
 };
 
 GO_API int go_get_roce_info(go_device_t *dev, struct go_roce_info *out);
@@ -306,12 +309,16 @@ struct go_comm_stats {
 	uint32_t ring_steps;
 	uint64_t ops_count;
 	uint64_t bytes_transferred;
+	int      dmabuf_active;     /* 1 if HBM DMA-BUF MR is registered via ibv_reg_dmabuf_mr */
+	int      dmabuf_fd;         /* exported Linux DMA-BUF fd (>=0) or -1 */
 };
 
 GO_API go_comm_t  *go_comm_create_shm(const char *group_name, int rank, int world_size, size_t max_bytes);
 GO_API go_comm_t  *go_comm_create_ex(const struct go_comm_cfg *cfg);
 GO_API const char *go_comm_transport_name(const go_comm_t *comm);
 GO_API int         go_comm_get_stats(const go_comm_t *comm, struct go_comm_stats *out);
+/* Export Gaudi2 HBM buffer as DMA-BUF and register GPUDirect-style RDMA MR via ibv_reg_dmabuf_mr. */
+GO_API int         go_comm_reg_dmabuf(go_comm_t *comm, go_device_t *dev, uint64_t hbm_va, size_t bytes);
 GO_API int         go_comm_barrier(go_comm_t *comm);
 GO_API int         go_comm_allreduce_f32(go_comm_t *comm, go_device_t *dev,
 				       uint64_t dst_va, uint64_t src_va, size_t count);
@@ -319,6 +326,9 @@ GO_API int         go_comm_allreduce_bf16(go_comm_t *comm, go_device_t *dev,
 					uint64_t dst_va, uint64_t src_va, size_t count);
 GO_API int         go_comm_allgather(go_comm_t *comm, go_device_t *dev,
 				   uint64_t dst_va, uint64_t src_va, size_t bytes_per_rank);
+/* All-to-All token dispatch for Expert Parallelism (EP=2/4/8): dst[src_rank] = src_of_src_rank[my_rank]. */
+GO_API int         go_comm_alltoall(go_comm_t *comm, go_device_t *dev,
+				  uint64_t dst_va, uint64_t src_va, size_t bytes_per_peer);
 GO_API int         go_comm_broadcast(go_comm_t *comm, go_device_t *dev,
 				   uint64_t va, size_t bytes, int root);
 GO_API void        go_comm_destroy(go_comm_t *comm);

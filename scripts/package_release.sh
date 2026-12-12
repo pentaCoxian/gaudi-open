@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Package prebuilt gaudi-open release artifacts (zero SynapseAI):
-#   1. gaudi-open-kernels-<VER>-gaudi2.tar.gz       (38 prebuilt pure-ALU .bin kernels + SHA256SUMS)
+#   1. gaudi-open-kernels-<VER>-gaudi2.tar.gz       (41 prebuilt pure-ALU .bin kernels + SHA256SUMS)
 #   2. gaudi-open-<VER>-linux-x86_64.tar.gz         (libgaudi_open.so, header, CMake/pkg-config, kernels)
 #   3. vllm_gaudi_open-<VER>-*.whl                  (with prebuilt libgaudi_open_vllm.so)
 #   4. torch_gaudi_open-<VER>-*.whl                 (with prebuilt _C.*.so)

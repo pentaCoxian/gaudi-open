@@ -16,7 +16,14 @@ import types
 import torch
 
 from . import _C  # noqa: F401  (registers PrivateUse1 allocator, guard, and ATen kernels)
-from .compiler import gaudi_open_compiler_backend, get_compile_count, register_dynamo_backend
+from .compiler import (
+    gaudi_open_compiler_backend,
+    get_compile_count,
+    get_partition_stats,
+    register_dynamo_backend,
+)
+from .functional import FlashAttention2Function, flash_attention
+from .optim import FusedAdamW
 
 _REGISTERED = False
 
@@ -42,6 +49,10 @@ def _register_backend() -> None:
     mod.get_telemetry = get_telemetry
     mod.get_roce_info = get_roce_info
     mod.audit_zero_synapse = audit_zero_synapse
+    mod.flash_attention = flash_attention
+    mod.FusedAdamW = FusedAdamW
+    mod.get_compile_count = get_compile_count
+    mod.get_partition_stats = get_partition_stats
     mod._is_in_bad_fork = lambda: False
     mod.manual_seed = lambda seed: None
     mod.manual_seed_all = lambda seed: None

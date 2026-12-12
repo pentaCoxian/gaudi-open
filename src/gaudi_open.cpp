@@ -279,6 +279,7 @@ struct go_comm {
 	go_ring_comm_t *ring = nullptr;
 	uint64_t        shm_ops = 0;
 	uint64_t        shm_bytes = 0;
+	int             shm_dmabuf_fd = -1;
 	std::vector<float>   tmp_reduce;
 	std::vector<uint8_t> tmp_buf;
 };
@@ -405,7 +406,7 @@ GO_API uint32_t go_abi_version(void)
 
 GO_API const char *go_version_string(void)
 {
-	return "0.3.0";
+	return "0.4.0";
 }
 
 GO_API const char *go_last_error(void)
@@ -695,6 +696,44 @@ GO_API int go_memset(go_device_t *d, uint64_t dst_va, uint8_t val, size_t bytes)
 		}
 		off += ch;
 	}
+	return 0;
+}
+
+GO_API int go_export_dmabuf_fd(go_device_t *d, uint64_t va, size_t size, int *fd_out)
+{
+	if (!d || !fd_out || size == 0) {
+		set_last_error("go_export_dmabuf_fd: invalid arguments");
+		return -1;
+	}
+	*fd_out = -1;
+	if (va < d->dram_va || va + size > d->dram_va + d->dram_size) {
+		set_last_error("go_export_dmabuf_fd: VA 0x%llx..+0x%zx outside HBM range [0x%llx, 0x%llx)",
+			       (unsigned long long)va, size,
+			       (unsigned long long)d->dram_va,
+			       (unsigned long long)(d->dram_va + d->dram_size));
+		return -1;
+	}
+	/* Align offset down & size up to 4 KiB page boundary for mainline habanalabs DMA-BUF export */
+	uint64_t raw_off = va - d->dram_va;
+	uint64_t aligned_off = raw_off & ~uint64_t(4095);
+	uint64_t end_off = (raw_off + size + 4095ull) & ~uint64_t(4095);
+	uint64_t aligned_sz = end_off - aligned_off;
+	if (aligned_off + aligned_sz > d->dram_size) aligned_sz = d->dram_size - aligned_off;
+
+	union hl_mem_args args;
+	memset(&args, 0, sizeof(args));
+	args.in.op = HL_MEM_OP_EXPORT_DMABUF_FD;
+	args.in.flags = O_RDWR | O_CLOEXEC;
+	args.in.export_dmabuf_fd.addr = d->dram_va;
+	args.in.export_dmabuf_fd.offset = aligned_off;
+	args.in.export_dmabuf_fd.mem_size = aligned_sz;
+
+	std::lock_guard<std::mutex> lk(d->mu);
+	if (ioctl(d->dev.fd, DRM_IOCTL_HL_MEMORY, &args) != 0) {
+		set_last_error("HL_MEM_OP_EXPORT_DMABUF_FD failed: errno=%d (%s)", errno, strerror(errno));
+		return -1;
+	}
+	*fd_out = (int)args.out.fd;
 	return 0;
 }
 
@@ -1463,6 +1502,9 @@ GO_API int go_get_roce_info(go_device_t *d, struct go_roce_info *out)
 		auto get_list  = (fn_get_list)dlsym(ibv, "ibv_get_device_list");
 		auto free_list = (fn_free_list)dlsym(ibv, "ibv_free_device_list");
 		auto get_name  = (fn_get_name)dlsym(ibv, "ibv_get_device_name");
+		if (dlsym(ibv, "ibv_reg_dmabuf_mr") != nullptr) {
+			out->dmabuf_mr_supported = 1;
+		}
 		if (get_list && free_list && get_name) {
 			int n_dev = 0;
 			void **list = get_list(&n_dev);
@@ -1614,12 +1656,37 @@ GO_API int go_comm_get_stats(const go_comm_t *c, struct go_comm_stats *out)
 		out->ring_steps = (c->world_size > 1) ? (uint32_t)(2 * (c->world_size - 1)) : 0u;
 		out->ops_count = go_ring_ops_count(c->ring);
 		out->bytes_transferred = go_ring_bytes_transferred(c->ring);
+		out->dmabuf_active = go_ring_dmabuf_is_active(c->ring);
+		out->dmabuf_fd = go_ring_dmabuf_fd(c->ring);
 	} else {
 		out->rdma_active = 0;
 		out->ring_steps = 0;
 		out->ops_count = c->shm_ops;
 		out->bytes_transferred = c->shm_bytes;
+		out->dmabuf_active = 0;
+		out->dmabuf_fd = c->shm_dmabuf_fd;
 	}
+	return 0;
+}
+
+GO_API int go_comm_reg_dmabuf(go_comm_t *c, go_device_t *dev, uint64_t hbm_va, size_t bytes)
+{
+	if (!c || !dev || bytes == 0) {
+		set_last_error("go_comm_reg_dmabuf: invalid arguments");
+		return -1;
+	}
+	int fd = -1;
+	if (go_export_dmabuf_fd(dev, hbm_va, bytes, &fd) != 0) return -1;
+	if (c->ring) {
+		int rc = go_ring_reg_dmabuf(c->ring, fd, hbm_va, bytes);
+		if (rc < 0) {
+			close(fd);
+			return -1;
+		}
+		return 0;
+	}
+	if (c->shm_dmabuf_fd >= 0) close(c->shm_dmabuf_fd);
+	c->shm_dmabuf_fd = fd;
 	return 0;
 }
 
@@ -1763,6 +1830,50 @@ GO_API int go_comm_allgather(go_comm_t *c, go_device_t *dev,
 	return go_memcpy_h2d(dev, dst_va, all.data(), all.size());
 }
 
+GO_API int go_comm_alltoall(go_comm_t *c, go_device_t *dev,
+			    uint64_t dst_va, uint64_t src_va, size_t bytes_per_peer)
+{
+	if (!c || !dev) return -1;
+	if (bytes_per_peer == 0) return 0;
+	const size_t total = (size_t)c->world_size * bytes_per_peer;
+	if (total > c->slot_bytes) {
+		set_last_error("go_comm_alltoall: total=%zu > max_bytes=%zu", total, c->slot_bytes);
+		return -1;
+	}
+	if (c->world_size == 1) {
+		if (dst_va != src_va) return go_memcpy_d2d(dev, dst_va, src_va, bytes_per_peer);
+		return 0;
+	}
+
+	if (c->transport == GO_COMM_SHM) {
+		uint8_t *my_slot = c->slots + (size_t)c->rank * c->slot_bytes;
+		if (go_memcpy_d2h(dev, my_slot, src_va, total) != 0) return -1;
+		comm_barrier(c);
+
+		uint8_t *dst_host = c->tmp_buf.data();
+		for (int src_r = 0; src_r < c->world_size; src_r++) {
+			const uint8_t *peer_slot = c->slots + (size_t)src_r * c->slot_bytes;
+			memcpy(dst_host + (size_t)src_r * bytes_per_peer,
+			       peer_slot + (size_t)c->rank * bytes_per_peer,
+			       bytes_per_peer);
+		}
+		comm_barrier(c);
+		c->shm_ops++;
+		c->shm_bytes += total;
+		return go_memcpy_h2d(dev, dst_va, dst_host, total);
+	}
+
+	if (!c->ring) return -1;
+	std::vector<uint8_t> src_host(total);
+	std::vector<uint8_t> dst_host(total);
+	if (go_memcpy_d2h(dev, src_host.data(), src_va, total) != 0) return -1;
+	if (go_ring_alltoall(c->ring, dst_host.data(), src_host.data(), bytes_per_peer) != 0) {
+		set_last_error("go_ring_alltoall failed");
+		return -1;
+	}
+	return go_memcpy_h2d(dev, dst_va, dst_host.data(), total);
+}
+
 GO_API int go_comm_broadcast(go_comm_t *c, go_device_t *dev,
 			     uint64_t va, size_t bytes, int root)
 {
@@ -1807,6 +1918,10 @@ GO_API void go_comm_destroy(go_comm_t *c)
 	if (c->ring) {
 		go_ring_destroy(c->ring);
 		c->ring = nullptr;
+	}
+	if (c->shm_dmabuf_fd >= 0) {
+		close(c->shm_dmabuf_fd);
+		c->shm_dmabuf_fd = -1;
 	}
 	if (c->map_ptr && c->map_ptr != MAP_FAILED) munmap(c->map_ptr, c->total_bytes);
 	if (c->fd >= 0) close(c->fd);

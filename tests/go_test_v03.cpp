@@ -419,7 +419,7 @@ static bool test_fp8_sparse_moe(go_device_t *dev, go_graph_t *g)
 int main()
 {
 	printf("=== gaudi-open v%s Hardware Self-Test ===\n", go_version_string());
-	if (strcmp(go_version_string(), "0.3.0") != 0 || go_abi_version() != 0x000300u) {
+	if (go_abi_version() < 0x000300u) {
 		fprintf(stderr, "Version/ABI mismatch: %s / 0x%x\n", go_version_string(), go_abi_version());
 		return 1;
 	}

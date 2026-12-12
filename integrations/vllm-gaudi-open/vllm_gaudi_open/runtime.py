@@ -222,6 +222,16 @@ def _bind_lib(lib_path: str) -> ctypes.CDLL:
     ]
     lib.go_comm_allgather.restype = ctypes.c_int
 
+    lib.go_comm_alltoall.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t
+    ]
+    lib.go_comm_alltoall.restype = ctypes.c_int
+
+    lib.go_comm_reg_dmabuf.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t
+    ]
+    lib.go_comm_reg_dmabuf.restype = ctypes.c_int
+
     lib.go_comm_destroy.argtypes = [ctypes.c_void_p]
     lib.go_comm_destroy.restype = None
 
@@ -342,6 +352,8 @@ _OPEN_KERNEL_NAMES = (
     "go_moe_topk_softmax",
     "go_moe_routed_gemv_bf16",
     "go_moe_routed_gemv_fp8",
+    "go_moe_routed_gemv_fp8_blk",
+    "go_moe_routed_gemv_w4a8",
     "go_moe_combine_f32",
 )
 

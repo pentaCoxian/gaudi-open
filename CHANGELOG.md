@@ -2,6 +2,35 @@
 
 All notable changes to `gaudi-open` are documented in this file.
 
+## [0.4.0] - 2026-12-12
+
+Major feature release implementing all 5 `v0.4.0` roadmap deliverables across `libgaudi_open.so` (ABI `0x000400`), 41 embedded pure-ALU open TPC kernels (`lookup=0`, `indirect_st_l=0`), `vllm-gaudi-open`, and `torch-gaudi-open` — 100% free of SynapseAI and closed Intel user-mode libraries.
+
+### Added
+- **GPUDirect-Style HBM DMA-BUF Export & RDMA Verbs (`src/gaudi_open.cpp`, `src/go_rdma.cpp`)**:
+  - Added `go_export_dmabuf_fd()` using mainline `DRM_IOCTL_HL_MEMORY` (`HL_MEM_OP_EXPORT_DMABUF_FD`) to export any Gaudi2 HBM allocation as a Linux kernel `/dmabuf:` file descriptor (verified `2 MiB` HBM export on HL-225 silicon).
+  - Added runtime dynamic loading of `ibv_reg_dmabuf_mr` (`go_roce_info.dmabuf_mr_supported`), `go_comm_reg_dmabuf()` (registering zero-host-bounce HBM DMA-BUF MRs on active RoCE PDs), and `go_comm_stats.{dmabuf_active, dmabuf_fd}`.
+  - Added **`go_comm_alltoall()`** (`(W-1)`-step clockwise ring relay over TCP/RoCE + POSIX SHM) for multi-card Expert Parallelism token dispatch; verified exact 4-rank byte-for-byte transpose in `go_test_v04`.
+- **Native Block-Scaled FP8 (`weight_scale_inv`) & W4A8 Sparse MoE Kernels (`kernels/`)**:
+  - Added `go_moe_routed_gemv_fp8_blk` (`128×128` block-scaled IEEE FP8 E4M3FN `weight_scale_inv`, `cos=0.999984` synthetic, **`cos=0.9999999`** on real `Qwen4-35B-A3B-FP8` safetensors weights directly off disk with zero dequantization).
+  - Added `go_moe_routed_gemv_w4a8` (`0.5 B/wt` 512-tile packed INT4 + group-128 FP32 scales, `cos=0.999856`, `2.8×` smaller MoE HBM footprint vs BF16).
+  - Added `go_adamw_step_f32` (fused 24-TPC decoupled AdamW optimizer step, `max_err=5.96e-08`, `31.9 us/step`, zero temporary HBM allocations).
+  - Rebuilt `libgaudi_open.so` with **41 embedded pure-ALU TPC kernels (`645.5 KiB`)**, all audited with `lookup=0`.
+- **Multi-Card Expert Parallelism (`EP=2/4/8`) & Block-FP8 / W4A8 in `vllm-gaudi-open`**:
+  - Added `GAUDI_OPEN_QUANT=fp8_block` (auto-detecting checkpoint `weight_scale_inv` block scales) and `GAUDI_OPEN_QUANT=w4a8` into `go_vllm_fast.c` (`go_vllm_execute_step_v3`), `runtime.py`, and `engine.py`.
+  - Added `ep_rank`, `ep_size`, and `ep_comm` expert-sharded MoE execution using `go_comm_alltoall` (`EP=2` vs `EP=1`: **`cos=1.0000000`**, `rank0_vs_rank1_diff=0.000000`, sharded expert HBM `5.00 MB/rank` vs `8.14 MB`).
+- **FlashAttention-2 Backward, `FusedAdamW`, Dynamic Shapes & FX Subgraph Partitioning in `torch-gaudi-open`**:
+  - Added `torch.gaudi_open.flash_attention` (`FlashAttention2Function`) combining native 4-DCORE MME + 48 MiB SRAM FA2 forward with exact 4-DCORE MME (zero-copy `trans_a`/`trans_b` `bmm`) + 24-TPC backward (`dQ/dK/dV` causal GQA `cos=1.000000` vs CPU).
+  - Added `torch.gaudi_open.FusedAdamW` invoking `_C.fused_adamw_step` (`go_adamw_step_f32`) with automatic FP32 master weights for BF16/FP16 parameters (`err=0.000001` vs PyTorch CPU `AdamW`; verified end-to-end Attention + Q/V LoRA fine-tuning on Gaudi2 HBM).
+  - Upgraded `torch.compile(model, backend="gaudi_open")` (`compiler.py` + `PlanBuilder.{emit_bmm, emit_sdpa, emit_permute_4d}`):
+    - Full Transformer Decoder Layer (`RMSNorm + QKV + 4D permute + MME-FA2 SDPA + O_proj + SwiGLU`) compiles into **1 single persistent `.gplan`**.
+    - **Dynamic Shape Specialization Cache** (`dynamic=True`) compiles & caches shape-specialized `.gplan`s across changing sequence lengths (`S=64/128/256`, `cos=1.00000`).
+    - **Automatic FX Subgraph Partitioning** splits mixed graphs with unsupported ops (e.g., `torch.sin`) into maximal contiguous `.gplan` segments + eager fallback (`max_err=0.000000`).
+- **New `go_test_v04` CTest Target**: `5 / 5` CTests (`go_test_core`, `go_test_kernels`, `go_test_v02`, `go_test_v03`, `go_test_v04`) pass in `1.90 s` on Gaudi2 HL-225 silicon; `10 / 10` `torch-gaudi-open` self-tests pass.
+
+### Fixed
+- Fixed 0-D wrapped CPU scalar promotion in `torch-gaudi-open` `run_binop_tpc` (`tensor * float`) by routing directly to the 24-TPC `SCALE` fast path.
+
 ## [0.3.0] - 2026-12-12
 
 Major feature release implementing all 5 `v0.3.0` roadmap deliverables across `libgaudi_open.so` (ABI `0x000300`), 38 embedded pure-ALU open TPC kernels (`lookup=0`), `ggml-gaudi`, `vllm-gaudi-open`, `torch-gaudi-open`, and automated prebuilt release packaging — 100% free of SynapseAI and closed Intel user-mode libraries.

@@ -245,6 +245,7 @@ struct VerbsApi {
 	void  *(*create_cq)(struct go_ibv_context *, int, void *, void *, int) = nullptr;
 	int    (*destroy_cq)(void *) = nullptr;
 	struct go_ibv_mr *(*reg_mr)(void *, void *, size_t, int) = nullptr;
+	struct go_ibv_mr *(*reg_dmabuf_mr)(void *, uint64_t, size_t, uint64_t, int, int) = nullptr;
 	int    (*dereg_mr)(struct go_ibv_mr *) = nullptr;
 	struct go_ibv_qp *(*create_qp)(void *, struct go_ibv_qp_init_attr *) = nullptr;
 	int    (*destroy_qp)(struct go_ibv_qp *) = nullptr;
@@ -265,6 +266,7 @@ struct VerbsApi {
 		create_cq        = (decltype(create_cq))       dlsym(dl, "ibv_create_cq");
 		destroy_cq       = (decltype(destroy_cq))      dlsym(dl, "ibv_destroy_cq");
 		reg_mr           = (decltype(reg_mr))          dlsym(dl, "ibv_reg_mr");
+		reg_dmabuf_mr    = (decltype(reg_dmabuf_mr))   dlsym(dl, "ibv_reg_dmabuf_mr");
 		dereg_mr         = (decltype(dereg_mr))        dlsym(dl, "ibv_dereg_mr");
 		create_qp        = (decltype(create_qp))       dlsym(dl, "ibv_create_qp");
 		destroy_qp       = (decltype(destroy_qp))      dlsym(dl, "ibv_destroy_qp");
@@ -374,6 +376,9 @@ struct go_ring_comm {
 	struct go_ibv_qp      *qp_prev = nullptr;
 	struct go_ibv_mr      *mr_tx   = nullptr;
 	struct go_ibv_mr      *mr_rx   = nullptr;
+	struct go_ibv_mr      *mr_dmabuf = nullptr;
+	int                    dmabuf_fd = -1;
+	bool                   dmabuf_active = false;
 	uint8_t               *tx_buf  = nullptr;
 	uint8_t               *rx_buf  = nullptr;
 	uint64_t               next_rx_addr = 0;
@@ -817,6 +822,8 @@ void go_ring_destroy(go_ring_comm_t *rc)
 	if (!rc) return;
 	if (rc->qp_next) rc->ibv.destroy_qp(rc->qp_next);
 	if (rc->qp_prev) rc->ibv.destroy_qp(rc->qp_prev);
+	if (rc->mr_dmabuf) rc->ibv.dereg_mr(rc->mr_dmabuf);
+	if (rc->dmabuf_fd >= 0) close(rc->dmabuf_fd);
 	if (rc->mr_tx)   rc->ibv.dereg_mr(rc->mr_tx);
 	if (rc->mr_rx)   rc->ibv.dereg_mr(rc->mr_rx);
 	if (rc->cq_send) rc->ibv.destroy_cq(rc->cq_send);
@@ -834,8 +841,65 @@ void go_ring_destroy(go_ring_comm_t *rc)
 const char *go_ring_transport_name(const go_ring_comm_t *rc) { return rc ? rc->transport_name.c_str() : "none"; }
 const char *go_ring_rdma_dev_name(const go_ring_comm_t *rc)  { return rc ? rc->rdma_dev_name.c_str() : ""; }
 int         go_ring_rdma_is_active(const go_ring_comm_t *rc) { return (rc && rc->rdma_active) ? 1 : 0; }
+int         go_ring_dmabuf_is_active(const go_ring_comm_t *rc) { return (rc && rc->dmabuf_active) ? 1 : 0; }
+int         go_ring_dmabuf_fd(const go_ring_comm_t *rc)      { return rc ? rc->dmabuf_fd : -1; }
 uint64_t    go_ring_ops_count(const go_ring_comm_t *rc)      { return rc ? rc->ops_count : 0; }
 uint64_t    go_ring_bytes_transferred(const go_ring_comm_t *rc) { return rc ? rc->bytes_transferred : 0; }
+
+int go_ring_reg_dmabuf(go_ring_comm_t *rc, int dmabuf_fd, uint64_t hbm_va, size_t bytes)
+{
+	if (!rc || dmabuf_fd < 0 || bytes == 0) return -1;
+	if (rc->mr_dmabuf) {
+		rc->ibv.dereg_mr(rc->mr_dmabuf);
+		rc->mr_dmabuf = nullptr;
+	}
+	if (rc->dmabuf_fd >= 0) {
+		close(rc->dmabuf_fd);
+		rc->dmabuf_fd = -1;
+	}
+	rc->dmabuf_fd = dmabuf_fd;
+	rc->dmabuf_active = false;
+
+	/* Ensure Verbs API + Gaudi2 hbl_N PD are open even when probing DMA-BUF on a single-card node */
+	if (!rc->ibv.dl) rc->ibv.load();
+	if (!rc->ibv.reg_dmabuf_mr) return 1; /* DMA-BUF fd exported cleanly, no ibv_reg_dmabuf_mr symbol */
+
+	if (!rc->pd && rc->ibv.get_device_list && rc->ibv.open_device && rc->ibv.alloc_pd) {
+		int n_dev = 0;
+		void **list = rc->ibv.get_device_list(&n_dev);
+		if (list) {
+			void *chosen = nullptr;
+			for (int i = 0; i < n_dev; i++) {
+				const char *nm = rc->ibv.get_device_name(list[i]);
+				if (nm && strncmp(nm, "hbl_", 4) == 0) {
+					chosen = list[i];
+					rc->rdma_dev_name = nm;
+					break;
+				}
+			}
+			if (!chosen && n_dev > 0) {
+				chosen = list[0];
+				const char *nm = rc->ibv.get_device_name(chosen);
+				if (nm) rc->rdma_dev_name = nm;
+			}
+			if (chosen) {
+				rc->ctx = rc->ibv.open_device(chosen);
+				if (rc->ctx) rc->pd = rc->ibv.alloc_pd(rc->ctx);
+			}
+			rc->ibv.free_device_list(list);
+		}
+	}
+	if (!rc->pd) return 1;
+
+	int access = GO_IBV_ACCESS_LOCAL_WRITE | GO_IBV_ACCESS_REMOTE_WRITE | GO_IBV_ACCESS_REMOTE_READ;
+	rc->mr_dmabuf = rc->ibv.reg_dmabuf_mr(rc->pd, 0, bytes, hbm_va, dmabuf_fd, access);
+	if (rc->mr_dmabuf) {
+		rc->dmabuf_active = true;
+		if (rc->rdma_active) rc->transport_name = "roce-dmabuf-ring";
+		return 0;
+	}
+	return 1; /* DMA-BUF exported, driver rejected MR (e.g. unroutable/unlinked NIC); graceful fallback */
+}
 
 int go_ring_barrier(go_ring_comm_t *rc)
 {
@@ -924,6 +988,43 @@ int go_ring_allgather(go_ring_comm_t *rc, void *dst_v, const void *src_v, size_t
 				       dst + (size_t)recv_c * bytes_per_rank, bytes_per_rank,
 				       (uint32_t)s) != 0)
 			return -1;
+	}
+	rc->ops_count++;
+	return 0;
+}
+
+int go_ring_alltoall(go_ring_comm_t *rc, void *dst_v, const void *src_v, size_t bytes_per_peer)
+{
+	if (!rc || !dst_v || !src_v || bytes_per_peer == 0) return 0;
+	const int W = rc->world_size;
+	const int R = rc->rank;
+	const uint8_t *src = (const uint8_t *)src_v;
+	uint8_t *dst = (uint8_t *)dst_v;
+
+	/* Local self-slice */
+	memcpy(dst + (size_t)R * bytes_per_peer, src + (size_t)R * bytes_per_peer, bytes_per_peer);
+	if (W <= 1) return 0;
+
+	/* Relay clockwise in (W-1) ring steps: step s forwards (W-1-s) slices and delivers 1 slice to dst */
+	std::vector<uint8_t> cur((size_t)(W - 1) * bytes_per_peer);
+	std::vector<uint8_t> rx((size_t)(W - 1) * bytes_per_peer);
+	for (int d = 1; d < W; d++) {
+		int target = (R + d) % W;
+		memcpy(cur.data() + (size_t)(d - 1) * bytes_per_peer,
+		       src + (size_t)target * bytes_per_peer,
+		       bytes_per_peer);
+	}
+
+	for (int s = 0; s < W - 1; s++) {
+		size_t n_slices = (size_t)(W - 1 - s);
+		size_t xfer = n_slices * bytes_per_peer;
+		if (ring_step_exchange(rc, cur.data(), xfer, rx.data(), xfer, (uint32_t)(0xA2A0u + s)) != 0)
+			return -1;
+		int src_rank = (R - s - 1 + W) % W;
+		memcpy(dst + (size_t)src_rank * bytes_per_peer, rx.data(), bytes_per_peer);
+		if (n_slices > 1) {
+			memcpy(cur.data(), rx.data() + bytes_per_peer, (n_slices - 1) * bytes_per_peer);
+		}
 	}
 	rc->ops_count++;
 	return 0;
